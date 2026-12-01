@@ -5,7 +5,9 @@ import {
 } from '@nestjs/common';
 import { Prisma, LienStatus } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { contains, pageParams, searchWords } from '../common/pagination';
 import { CommodityPricesService } from '../commodity-prices/commodity-prices.service';
+import { assertFinancierOrgUsable } from '../financier/financier-org-status';
 
 /**
  * Read-side surface for the Lien Portfolio table on the financier UI.
@@ -30,7 +32,10 @@ export class LiensService {
     private readonly commodityPrices: CommodityPricesService,
   ) {}
 
-  private async requireFinancierOrg(userId: string) {
+  private async requireFinancierOrg(
+    userId: string,
+    opts: { allowSuspended?: boolean } = {},
+  ) {
     const user = await this.prisma.user.findUnique({
       where: { id: userId },
       select: {
@@ -46,12 +51,7 @@ export class LiensService {
         'This account is not associated with a FinancierOrg',
       );
     }
-    if (user.financierOrg.status === 'SUSPENDED') {
-      throw new ForbiddenException({
-        code: 'FINANCIER_ORG_SUSPENDED',
-        message: 'Your organisation is currently suspended.',
-      });
-    }
+    assertFinancierOrgUsable(user.financierOrg, opts);
     return { financierOrg: user.financierOrg, tenantId: user.tenantId };
   }
 
@@ -64,11 +64,13 @@ export class LiensService {
       commodity?: string;
       page?: string;
       limit?: string;
+      search?: string;
     },
   ) {
-    const { financierOrg } = await this.requireFinancierOrg(callerUserId);
-    const page = Math.max(1, parseInt(query.page || '1', 10));
-    const limit = Math.min(100, Math.max(1, parseInt(query.limit || '20', 10)));
+    const { financierOrg } = await this.requireFinancierOrg(callerUserId, {
+      allowSuspended: true,
+    });
+    const { page, limit, skip } = pageParams(query.page, query.limit);
 
     const where: any = { financierOrgId: financierOrg.id };
     if (query.status) where.status = query.status;
@@ -83,10 +85,23 @@ export class LiensService {
       }
     }
 
+    // Every word must match the client, the receipt or its warehouse (R-17).
+    const words = searchWords(query.search);
+    if (words.length) {
+      where.AND = words.map((w) => ({
+        OR: [
+          { client: { firstName: contains(w) } },
+          { client: { lastName: contains(w) } },
+          { receipt: { receiptNumber: contains(w) } },
+          { receipt: { warehouse: { name: contains(w) } } },
+        ],
+      }));
+    }
+
     const [rows, total] = await Promise.all([
       this.prisma.lien.findMany({
         where,
-        skip: (page - 1) * limit,
+        skip,
         take: limit,
         orderBy: { placedAt: 'desc' },
         include: this.lienInclude,
@@ -124,7 +139,9 @@ export class LiensService {
   }
 
   async getFinancierLienDetail(callerUserId: string, lienId: string) {
-    const { financierOrg } = await this.requireFinancierOrg(callerUserId);
+    const { financierOrg } = await this.requireFinancierOrg(callerUserId, {
+      allowSuspended: true,
+    });
     const lien = await this.prisma.lien.findFirst({
       where: { id: lienId, financierOrgId: financierOrg.id },
       include: this.lienInclude,

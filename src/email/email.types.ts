@@ -15,9 +15,23 @@ export enum EmailJobName {
 // (locked-in semantics — template edits don't retro-mutate queued jobs).
 export interface EmailJobPayload {
   to: string;
+  /** What kind of email it is (sets its retry policy), for the logs. */
+  kind?: EmailDelivery;
   subject: string;
   text: string;
   // Reserved for the HTML template upgrade. The processor falls through
   // gracefully when this is absent.
   html?: string;
+}
+
+/**
+ * How long each kind of email is worth retrying (R-06): a one-time code is
+ * useless once it expires, a link lasts longer, a notice can wait.
+ */
+export type EmailDelivery = 'code' | 'link' | 'notice';
+
+/** `a***@example.com`, for logs: never a full address (B-36). */
+export function maskEmail(address: string): string {
+  const at = address.indexOf('@');
+  return at > 0 ? `${address[0]}***${address.slice(at)}` : '***';
 }

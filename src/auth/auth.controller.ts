@@ -3,9 +3,18 @@ import {
   Post,
   Body,
   Get,
+  Headers,
+  Ip,
   UnauthorizedException,
   UseGuards,
 } from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
+import {
+  DESK_STEP,
+  RESET,
+  RESET_REQUEST,
+  SIGN_IN,
+} from '../common/throttling/limits';
 import {
   ApiTags,
   ApiOperation,
@@ -29,6 +38,8 @@ import { WarehouseAuthService } from './warehouse-auth.service';
 import { JwtAuthGuard } from './jwt.guard';
 import { CurrentUser } from '../common/decorators/user.decorator';
 import { PrismaService } from '../prisma/prisma.service';
+import { SessionsService } from '../sessions/sessions.service';
+import { usableRoles } from '../users/users.service';
 
 @ApiTags('Authentication')
 @Controller('auth')
@@ -37,33 +48,40 @@ export class AuthController {
     private readonly authService: AuthService,
     private readonly warehouseAuth: WarehouseAuthService,
     private readonly prisma: PrismaService,
+    private readonly sessions: SessionsService,
   ) {}
 
+  @Throttle(SIGN_IN)
   @Post('login')
   @ApiOperation({ summary: 'Log in to the system' })
   @ApiResponse({ status: 200, type: AuthResponseDto })
-  login(@Body() body: LoginDto): Promise<AuthResponseDto> | any {
-    return this.authService.login(body.email, body.password);
-  }
-
-  @Post('refresh')
-  @ApiOperation({ summary: 'Refresh access token' })
-  @ApiResponse({ status: 200, type: AuthResponseDto })
-  refresh(): AuthResponseDto {
-    return {
-      success: true,
-      message: 'Refresh endpoint stub',
-      accessToken: 'new-token-here',
-    };
+  login(
+    @Body() body: LoginDto,
+    @Ip() ipAddress: string,
+    @Headers('user-agent') userAgent?: string,
+  ): Promise<AuthResponseDto> | any {
+    return this.authService.login(body.email, body.password, {
+      ipAddress,
+      userAgent,
+    });
   }
 
   @Post('logout')
-  @ApiOperation({ summary: 'Log out of the system' })
+  @UseGuards(JwtAuthGuard)
+  @ApiBearerAuth()
+  @ApiOperation({
+    summary:
+      'Sign out: ends this session on the server, so its token stops working at once (AUTH-01). Other sessions of the same user are untouched.',
+  })
   @ApiResponse({ status: 200, type: BaseResponseDto })
-  logout(): BaseResponseDto {
-    return { success: true, message: 'Logout endpoint stub' };
+  async logout(
+    @CurrentUser('sessionId') sessionId: string,
+  ): Promise<BaseResponseDto> {
+    await this.sessions.end(sessionId);
+    return { success: true, message: 'Signed out.' };
   }
 
+  @Throttle(RESET_REQUEST)
   @Post('forgot-password')
   @ApiOperation({
     summary:
@@ -74,6 +92,7 @@ export class AuthController {
     return this.authService.forgotPassword(body.email);
   }
 
+  @Throttle(RESET)
   @Post('reset-password')
   @ApiOperation({
     summary:
@@ -86,6 +105,7 @@ export class AuthController {
 
   // ── Warehouse shared-credential login ───────────────────────────────────
 
+  @Throttle(SIGN_IN)
   @Post('warehouse-login')
   @ApiOperation({
     summary:
@@ -95,6 +115,7 @@ export class AuthController {
     return this.warehouseAuth.warehouseLogin(body.email, body.password);
   }
 
+  @Throttle(DESK_STEP)
   @Post('warehouse-login/change-password')
   @ApiOperation({
     summary:
@@ -107,13 +128,23 @@ export class AuthController {
     );
   }
 
+  @Throttle(DESK_STEP)
   @Post('warehouse-login/select-manager')
   @ApiOperation({
     summary:
-      "Step 2: consume a `selectToken` + the chosen manager's id. The chosen manager must be currently assigned to the warehouse. Returns a full session JWT with sub=managerUserId — every CurrentUser('id') downstream resolves to the specific human, preserving the audit chain.",
+      "Step 2: consume a `selectToken` + the chosen manager's id + that manager's own PIN (the one set in Settings). The chosen manager must be currently assigned to the warehouse. Five wrong PINs lock the PIN for 15 minutes (429 PIN_LOCKED). Returns a full session JWT with sub=managerUserId — every CurrentUser('id') downstream resolves to the specific human, preserving the audit chain.",
   })
-  warehouseSelectManager(@Body() body: WarehouseSelectManagerDto) {
-    return this.warehouseAuth.selectManager(body.selectToken, body.managerId);
+  warehouseSelectManager(
+    @Body() body: WarehouseSelectManagerDto,
+    @Ip() ipAddress: string,
+    @Headers('user-agent') userAgent?: string,
+  ) {
+    return this.warehouseAuth.selectManager(
+      body.selectToken,
+      body.managerId,
+      body.pin,
+      { ipAddress, userAgent },
+    );
   }
 
   @Get('me')
@@ -124,7 +155,11 @@ export class AuthController {
       "Get the current JWT bearer's user profile. Re-reads from the DB on every call so role / status changes are picked up without forcing a re-login.",
   })
   @ApiResponse({ status: 200, type: UserProfileDto })
-  async getMe(@CurrentUser('id') userId: string): Promise<UserProfileDto | any> {
+  async getMe(
+    @CurrentUser('id') userId: string,
+    @CurrentUser('roles') tokenRoles: string[],
+    @CurrentUser('warehouseId') deskWarehouseId?: string,
+  ): Promise<UserProfileDto | any> {
     const user = await this.prisma.user.findUnique({
       where: { id: userId },
       include: { roles: { include: { role: true } } },
@@ -139,8 +174,10 @@ export class AuthController {
       firstName: user.firstName,
       lastName: user.lastName,
       tenantId: user.tenantId,
+      // AUTH-03: the desk session's warehouse; null for a personal sign-in.
+      warehouseId: deskWarehouseId ?? null,
       status: user.status,
-      roles: user.roles.map((ur) => ur.role.name),
+      roles: usableRoles(user.roles, tokenRoles),
     };
   }
 }

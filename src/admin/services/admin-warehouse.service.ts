@@ -6,11 +6,22 @@ import {
 import * as bcrypt from 'bcrypt';
 import { randomInt } from 'node:crypto';
 import { PrismaService } from '../../prisma/prisma.service';
-import { ReceiptStatus, WarehouseStatus, WithdrawalStatus } from '@prisma/client';
+import { SessionsService } from '../../sessions/sessions.service';
+import {
+  Prisma,
+  ReceiptStatus,
+  WarehouseStatus,
+  WithdrawalStatus,
+} from '@prisma/client';
+import { addManagersToWarehouse } from '../../managers/warehouse-roster';
+import { FRONTEND_ROUTES, frontendUrl } from '../../common/frontend-url';
+import { assertStrongPassword } from '../../common/password-policy';
+import { CreateWarehouseDto, UpdateWarehouseDto } from '../dto/warehouse.dto';
 import {
   statusesForGroup,
   deriveGroup,
   HELD_STATUSES,
+  DEPOSIT_ROOT,
 } from '../../inventory/inventory.types';
 
 // In-warehouse = client-owned, physically present. ACTIVE + held-* leaves.
@@ -22,7 +33,10 @@ const IN_WAREHOUSE_STATUSES: ReceiptStatus[] = [
 
 @Injectable()
 export class AdminWarehouseService {
-  constructor(private prisma: PrismaService) {}
+  constructor(
+    private prisma: PrismaService,
+    private sessions: SessionsService,
+  ) {}
 
   // ─── LIST ──────────────────────────────────────────────────────────────────
 
@@ -77,7 +91,7 @@ export class AdminWarehouseService {
           by: ['warehouseId'],
           where: {
             tenantId,
-            parentReceiptId: null,
+            ...DEPOSIT_ROOT,
             warehouseId: { in: warehouses.map((w) => w.id) },
           },
           _count: { _all: true },
@@ -169,7 +183,7 @@ export class AdminWarehouseService {
           .then((r) => r.length),
         // Root deposits made into this warehouse — matches the WM dashboard.
         this.prisma.receipt.count({
-          where: { warehouseId: id, tenantId, parentReceiptId: null },
+          where: { warehouseId: id, tenantId, ...DEPOSIT_ROOT },
         }),
         this.prisma.receipt.aggregate({
           where: {
@@ -368,55 +382,36 @@ export class AdminWarehouseService {
 
   async createWarehouse(
     tenantId: string,
-    dto: {
-      name: string;
-      location: string;
-      code?: string;
-      type?: string;
-      state?: string;
-      address?: string;
-      capacityMt?: number;
-      commodityIds?: string[];
-      managerIds?: string[];
-    },
+    dto: CreateWarehouseDto,
+    actorUserId: string,
   ) {
-    const { commodityIds = [], managerIds = [], ...warehouseData } = dto;
+    const commodityIds = dto.commodityIds ?? [];
+    const managerIds = dto.managerIds ?? [];
+    await this.assertTenantCommodities(tenantId, commodityIds);
 
     return this.prisma.$transaction(async (tx) => {
+      // Field by field: a request body is never spread into Prisma `data`.
       const warehouse = await tx.warehouse.create({
         data: {
-          ...warehouseData,
           tenantId,
+          name: dto.name.trim(),
+          location: dto.location.trim(),
+          code: dto.code?.trim(),
+          type: dto.type,
+          state: dto.state,
+          address: dto.address,
+          capacityMt: dto.capacityMt,
           status: WarehouseStatus.ACTIVE,
         },
       });
 
-      // Link commodities via WarehouseCommodity upsert
-      for (const commodityId of commodityIds) {
-        await tx.warehouseCommodity.upsert({
-          where: {
-            warehouseId_commodityId: { warehouseId: warehouse.id, commodityId },
-          },
-          create: {
-            warehouseId: warehouse.id,
-            commodityId,
-            tenantId,
-            storageFeePerUnit: 0,
-          },
-          update: {},
-        });
-      }
-
-      // Assign managers if provided
+      await this.linkCommodities(tx, tenantId, warehouse.id, commodityIds);
       if (managerIds.length > 0) {
-        await tx.warehouseManagerAssignment.createMany({
-          data: managerIds.map((managerId) => ({
-            tenantId,
-            warehouseId: warehouse.id,
-            managerId,
-            assignedBy: managerId,
-          })),
-          skipDuplicates: true,
+        await addManagersToWarehouse(tx, {
+          tenantId,
+          warehouseId: warehouse.id,
+          managerIds,
+          assignedBy: actorUserId,
         });
       }
 
@@ -429,23 +424,79 @@ export class AdminWarehouseService {
   async updateWarehouse(
     tenantId: string,
     id: string,
-    dto: {
-      name?: string;
-      location?: string;
-      code?: string;
-      type?: string;
-      state?: string;
-      address?: string;
-      capacityMt?: number;
-      status?: WarehouseStatus;
-    },
+    dto: UpdateWarehouseDto,
+    actorUserId: string,
   ) {
     const warehouse = await this.prisma.warehouse.findFirst({
       where: { id, tenantId },
+      select: { id: true },
     });
     if (!warehouse) throw new NotFoundException('Warehouse not found');
 
-    return this.prisma.warehouse.update({ where: { id }, data: dto });
+    const commodityIds = dto.commodityIds ?? [];
+    const managerIds = dto.managerIds ?? [];
+    await this.assertTenantCommodities(tenantId, commodityIds);
+
+    const data: Prisma.WarehouseUpdateInput = {};
+    if (dto.name !== undefined) data.name = dto.name.trim();
+    if (dto.location !== undefined) data.location = dto.location.trim();
+    if (dto.code !== undefined) data.code = dto.code.trim();
+    if (dto.type !== undefined) data.type = dto.type;
+    if (dto.state !== undefined) data.state = dto.state;
+    if (dto.address !== undefined) data.address = dto.address;
+    if (dto.capacityMt !== undefined) data.capacityMt = dto.capacityMt;
+    if (dto.status !== undefined) data.status = dto.status;
+
+    return this.prisma.$transaction(async (tx) => {
+      const updated =
+        Object.keys(data).length > 0
+          ? await tx.warehouse.update({ where: { id }, data })
+          : await tx.warehouse.findUniqueOrThrow({ where: { id } });
+
+      // Additive: the edit form sends the full selection, but a missing id
+      // is never read as "remove" (see UpdateWarehouseDto).
+      await this.linkCommodities(tx, tenantId, id, commodityIds);
+      if (managerIds.length > 0) {
+        await addManagersToWarehouse(tx, {
+          tenantId,
+          warehouseId: id,
+          managerIds,
+          assignedBy: actorUserId,
+        });
+      }
+
+      return updated;
+    });
+  }
+
+  private async assertTenantCommodities(
+    tenantId: string,
+    commodityIds: string[],
+  ) {
+    if (commodityIds.length === 0) return;
+    const count = await this.prisma.commodity.count({
+      where: { id: { in: commodityIds }, tenantId },
+    });
+    if (count !== new Set(commodityIds).size) {
+      throw new BadRequestException(
+        'One or more commodity IDs are invalid or do not belong to this organisation.',
+      );
+    }
+  }
+
+  private async linkCommodities(
+    tx: Prisma.TransactionClient,
+    tenantId: string,
+    warehouseId: string,
+    commodityIds: string[],
+  ) {
+    for (const commodityId of new Set(commodityIds)) {
+      await tx.warehouseCommodity.upsert({
+        where: { warehouseId_commodityId: { warehouseId, commodityId } },
+        create: { warehouseId, commodityId, tenantId, storageFeePerUnit: 0 },
+        update: {},
+      });
+    }
   }
 
   // ─── COMMODITY LINKING ─────────────────────────────────────────────────────
@@ -507,38 +558,18 @@ export class AdminWarehouseService {
   ) {
     const warehouse = await this.prisma.warehouse.findFirst({
       where: { id: warehouseId, tenantId },
+      select: { id: true },
     });
     if (!warehouse) throw new NotFoundException('Warehouse not found');
 
-    const existing = await this.prisma.warehouseManagerAssignment.findMany({
-      where: { warehouseId, tenantId, unassignedAt: null },
-      select: { managerId: true },
-    });
-    const existingIds = new Set(existing.map((e) => e.managerId));
-    const newIds = managerIds.filter((id) => !existingIds.has(id));
-
-    if (newIds.length > 0) {
-      await this.prisma.warehouseManagerAssignment.createMany({
-        data: newIds.map((managerId) => ({
-          tenantId,
-          warehouseId,
-          managerId,
-          assignedBy,
-        })),
-      });
-      // Force a password rotation on the next warehouse sign-in. Per spec:
-      // every new inheritance triggers a rotation, so the prior team's
-      // shared credential is invalidated.
-      await this.prisma.warehouse.update({
-        where: { id: warehouseId },
-        data: { mustChangePassword: true },
-      });
-    }
-
-    return {
-      assigned: newIds.length,
-      alreadyAssigned: managerIds.length - newIds.length,
-    };
+    return this.prisma.$transaction((tx) =>
+      addManagersToWarehouse(tx, {
+        tenantId,
+        warehouseId,
+        managerIds,
+        assignedBy,
+      }),
+    );
   }
 
   // ─── WAREHOUSE CREDENTIAL (admin-controlled) ───────────────────────────────
@@ -580,6 +611,7 @@ export class AdminWarehouseService {
       );
     }
 
+    if (args.password !== undefined) assertStrongPassword(args.password);
     const password = args.password ?? this.generateInitialPassword();
     const hash = await bcrypt.hash(password, 10);
 
@@ -594,13 +626,19 @@ export class AdminWarehouseService {
         mustChangePassword: true,
       },
     });
+    // Whoever is signed in at the desk signs in again (AUTH-01).
+    await this.sessions.endDeskSessions(warehouseId, 'DESK_PASSWORD_CHANGED');
 
     return {
       success: true,
       message:
         'Warehouse credentials set. The next sign-in will require a password change.',
       // Returned ONCE — the admin must record/relay it before leaving the page.
-      credentials: { email, initialPassword: password },
+      credentials: {
+        email,
+        initialPassword: password,
+        loginUrl: frontendUrl(FRONTEND_ROUTES.warehouseSignIn),
+      },
     };
   }
 
@@ -630,11 +668,16 @@ export class AdminWarehouseService {
         mustChangePassword: true,
       },
     });
+    await this.sessions.endDeskSessions(warehouseId, 'DESK_PASSWORD_CHANGED');
     return {
       success: true,
       message:
         'Warehouse password reset. The next sign-in will require a password change.',
-      credentials: { email: warehouse.email, initialPassword: password },
+      credentials: {
+        email: warehouse.email,
+        initialPassword: password,
+        loginUrl: frontendUrl(FRONTEND_ROUTES.warehouseSignIn),
+      },
     };
   }
 

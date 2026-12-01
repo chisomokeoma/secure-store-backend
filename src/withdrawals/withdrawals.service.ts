@@ -6,20 +6,59 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
-import { WithdrawalStatus } from '@prisma/client';
+import { Prisma, WithdrawalStatus } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { WAREHOUSE_PUBLIC_SELECT } from '../common/projections';
+import { toNum } from '../common/decimal';
 import { InventoryLedgerService } from '../inventory/inventory-ledger.service';
-import { HELD_STATUSES } from '../inventory/inventory.types';
-import { StorageFeesService } from '../storage-fees/storage-fees.service';
+import {
+  assertQuantityForUnit,
+  ReceiptNotTransactableException,
+} from '../inventory/inventory.types';
+import {
+  lockReceiptForUpdate,
+  withSerializableTx,
+  withTransition,
+} from '../inventory/inventory.tx';
+import {
+  endOfPlannedDay,
+  FeeTerms,
+  feeTermsOf,
+  measureOf,
+  StorageFeesService,
+} from '../storage-fees/storage-fees.service';
 import { NotificationsService } from '../notifications/notifications.service';
+import { PaymentSettingsService } from '../payment-settings/payment-settings.service';
 import { SecurityService } from '../security/security.service';
+import { onBehalfBinding } from '../security/otp-binding';
 import {
   CalculateWithdrawalDto,
   CreateWithdrawalDto,
   EditWithdrawalDto,
 } from './dto/withdrawals.dto';
+import { AccessScope, heldRowScope, ownRowScope } from '../common/access-scope';
+import { pageParams } from '../common/pagination';
 
-const HANDLING_FEE = 10000;
+/**
+ * The planned date must be today or later. A day of slack keeps a client
+ * ahead of UTC from being refused their own "today".
+ */
+function assertPlannedDateAhead(plannedDate: Date) {
+  if (
+    Number.isNaN(plannedDate.getTime()) ||
+    endOfPlannedDay(plannedDate).getTime() < Date.now() - 86_400_000
+  ) {
+    throw new BadRequestException('plannedDate must be today or later.');
+  }
+}
+
+/** A person as `{ id, name }`, for the actors on a withdrawal (AUD-01). */
+const actorSelect = {
+  select: { id: true, firstName: true, lastName: true },
+} as const;
+function actor(u: { id: string; firstName: string; lastName: string } | null) {
+  return u ? { id: u.id, name: `${u.firstName} ${u.lastName}` } : null;
+}
 
 // How long a PENDING_PAYMENT withdrawal "reserves" quantity against its
 // source receipt before we treat it as abandoned. Past this, the lazy
@@ -27,7 +66,7 @@ const HANDLING_FEE = 10000;
 // so an abandoned flow doesn't trap inventory forever, but the next
 // person trying to confirm payment against that abandoned row will
 // correctly fail at hold time if someone else won the race.
-const PENDING_PAYMENT_TTL_MINUTES = 30;
+export const PENDING_PAYMENT_TTL_MINUTES = 30;
 
 @Injectable()
 export class WithdrawalsService {
@@ -37,19 +76,18 @@ export class WithdrawalsService {
     private storageFees: StorageFeesService,
     private notifications: NotificationsService,
     private security: SecurityService,
+    private paymentSettings: PaymentSettingsService,
   ) {}
 
   async getWithdrawals(
     tenantId: string,
     filters: { status?: string; page?: string; limit?: string; search?: string },
-    forClientId?: string,
+    scope: AccessScope,
   ) {
-    const page = parseInt(filters.page || '1', 10);
-    const limit = parseInt(filters.limit || '10', 10);
-    const skip = (page - 1) * limit;
+    // Bounded: at most 100 a page, and no NaN or negative values (R-09).
+    const { page, limit, skip } = pageParams(filters.page, filters.limit, 10);
 
-    const where: any = { tenantId };
-    if (forClientId) where.clientId = forClientId;
+    const where: any = { tenantId, ...heldRowScope(scope) };
     if (filters.status) where.status = filters.status as WithdrawalStatus;
     if (filters.search) {
       where.OR = [
@@ -84,7 +122,7 @@ export class WithdrawalsService {
         reference: w.reference,
         receiptNumber: w.receipt.receiptNumber,
         commodity: w.receipt.commodity.name,
-        quantity: w.quantity,
+        quantity: toNum(w.quantity),
         status: w.status,
         createdAt: w.createdAt,
       })),
@@ -109,7 +147,10 @@ export class WithdrawalsService {
         ...(warehouseIds ? { warehouseId: { in: warehouseIds } } : {}),
         ...(commodityId ? { commodityId } : {}),
       },
-      include: { commodity: true, warehouse: true },
+      include: {
+        commodity: true,
+        warehouse: { select: WAREHOUSE_PUBLIC_SELECT },
+      },
     });
 
     return receipts.map((r) => ({
@@ -140,15 +181,18 @@ export class WithdrawalsService {
   async getReceiptPrefill(
     tenantId: string,
     receiptId: string,
-    forClientId?: string,
+    scope: AccessScope,
   ) {
     const r = await this.prisma.receipt.findFirst({
       where: {
         id: receiptId,
         tenantId,
-        ...(forClientId ? { clientId: forClientId } : {}),
+        ...ownRowScope(scope),
       },
-      include: { warehouse: true, commodity: true },
+      include: {
+        warehouse: { select: WAREHOUSE_PUBLIC_SELECT },
+        commodity: true,
+      },
     });
     if (!r) throw new NotFoundException('Receipt not found');
 
@@ -216,13 +260,24 @@ export class WithdrawalsService {
    * → tenant-default), this throws 400 with a clear admin nudge — same
    * error the create endpoint would throw.
    */
-  async calculateWithdrawal(tenantId: string, dto: CalculateWithdrawalDto) {
+  async calculateWithdrawal(
+    tenantId: string,
+    dto: CalculateWithdrawalDto,
+    scope: AccessScope,
+  ) {
     if (dto.quantity <= 0) {
       throw new BadRequestException('Quantity must be greater than zero');
     }
 
+    // A client may only quote their own receipts (SEC-03), a manager only
+    // their warehouses' (AZ-04); the quote reveals the receipt's quantity
+    // and deposit date.
     const receipt = await this.prisma.receipt.findFirst({
-      where: { id: dto.receiptId, tenantId },
+      where: {
+        id: dto.receiptId,
+        tenantId,
+        ...ownRowScope(scope),
+      },
       include: {
         commodity: true,
         warehouse: { select: { id: true, name: true, location: true } },
@@ -240,24 +295,31 @@ export class WithdrawalsService {
       receipt.warehouseId,
       receipt.commodityId,
     );
-    const now = new Date();
+    // Through the planned date when given: what the withdrawal will charge
+    // (FEE-03). Otherwise storage to now.
+    let throughDate = new Date();
+    if (dto.plannedDate) {
+      const planned = new Date(dto.plannedDate);
+      assertPlannedDateAhead(planned);
+      throughDate = endOfPlannedDay(planned);
+    }
     const storageFee = this.storageFees.calculateFee(
       policy,
       dto.quantity,
-      receipt.commodity.unitOfMeasure,
+      measureOf(receipt.commodity),
       receipt.dateOfDeposit,
-      now,
-      receipt.commodity.standardBagWeightKg ?? undefined,
+      throughDate,
     );
-    const totalFee = storageFee + HANDLING_FEE;
+    const handlingFee = await this.paymentSettings.handlingFee(tenantId);
+    const totalFee = storageFee.add(handlingFee);
 
     return {
-      totalFee,
+      totalFee: toNum(totalFee),
       breakdown: {
         quantity: dto.quantity,
         unit: receipt.commodity.unitOfMeasure,
-        storageFee,
-        handlingFee: HANDLING_FEE,
+        storageFee: toNum(storageFee),
+        handlingFee: toNum(handlingFee),
         // Kept for FE backward compat — equals policy.rate. The actual fee
         // depends on policy.feeType (per-day / per-week / etc.) so always
         // render with the policy block below for accurate context.
@@ -280,7 +342,7 @@ export class WithdrawalsService {
         },
         period: {
           depositDate: receipt.dateOfDeposit,
-          throughDate: now,
+          throughDate,
         },
       },
     };
@@ -302,24 +364,14 @@ export class WithdrawalsService {
     if (dto.quantity <= 0) {
       throw new BadRequestException('Quantity must be greater than zero');
     }
+    const plannedDate = new Date(dto.plannedDate);
+    assertPlannedDateAhead(plannedDate);
 
-    // 2FA gate. No-op if the client has 2FA off. When on:
-    //  - client-initiated: requires their PIN + a fresh OTP
-    //  - WM on-behalf: OTP only (sent to client, who reads it to the WM)
-    await this.security.assertTransactionAuth({
-      userId: clientId,
-      purpose: 'WITHDRAWAL',
-      pin: dto.pin,
-      otp: dto.otp,
-      isOnBehalf: opts.isOnBehalf,
-    });
-
-    // Resolve the active storage-fee policy via the fallback chain
-    // (warehouse+commodity → warehouse → commodity → tenant default) and
-    // compute a PROVISIONAL fee — the dispatch step recomputes against
-    // the actual collection date so storage accrual is accounted for.
+    // The receipt must belong to the client the withdrawal is for: the
+    // caller themselves, or the client a warehouse manager acts for
+    // (SEC-03). Anything else is "not found".
     const sourceReceipt = await this.prisma.receipt.findFirst({
-      where: { id: dto.receiptId, tenantId },
+      where: { id: dto.receiptId, tenantId, clientId },
       include: { commodity: true },
     });
     if (!sourceReceipt) throw new NotFoundException('Receipt not found');
@@ -341,127 +393,155 @@ export class WithdrawalsService {
           clientId,
         ).catch(() => undefined);
       }
-      throw new ConflictException(
-        `Receipt is not in an active state (status=${sourceReceipt.status}).`,
+      throw new ReceiptNotTransactableException(
+        sourceReceipt.id,
+        sourceReceipt.status,
+        sourceReceipt.approvalStatus,
       );
     }
-    if (sourceReceipt.approvalStatus !== 'APPROVED') {
-      throw new ConflictException(
-        `Receipt has not been approved by an admin (approval=${sourceReceipt.approvalStatus}).`,
+    if (sourceReceipt.approvalStatus !== 'APPROVED' || sourceReceipt.isParent) {
+      throw new ReceiptNotTransactableException(
+        sourceReceipt.id,
+        sourceReceipt.isParent ? 'SPLIT' : sourceReceipt.status,
+        sourceReceipt.approvalStatus,
       );
     }
-    if (sourceReceipt.isParent) {
-      throw new ConflictException(
-        'This receipt has been superseded by child receipts and cannot be withdrawn against directly.',
-      );
-    }
+    assertQuantityForUnit(dto.quantity, sourceReceipt.commodity.unitOfMeasure);
 
-    // Before we even compute "available", surface the most common cause of
-    // a re-submit conflict: THE SAME CLIENT already has a live PENDING_PAYMENT
-    // withdrawal against this receipt. That's nearly always the
-    // back-then-forward wizard navigation case, and the FE can resume the
-    // existing row instead of starting a new one. Distinct error code so the
-    // FE can branch on it.
-    const cutoff = new Date(
-      Date.now() - PENDING_PAYMENT_TTL_MINUTES * 60 * 1000,
-    );
-    const existingForSameClient = await this.prisma.withdrawal.findFirst({
-      where: {
-        tenantId,
-        clientId,
-        receiptId: sourceReceipt.id,
-        status: WithdrawalStatus.PENDING_PAYMENT,
-        createdAt: { gt: cutoff },
-      },
-      orderBy: { createdAt: 'desc' },
-      select: {
-        id: true,
-        reference: true,
-        quantity: true,
-        totalFee: true,
-        plannedDate: true,
-        createdAt: true,
-      },
-    });
-    if (existingForSameClient) {
-      throw new ConflictException({
-        code: 'PENDING_WITHDRAWAL_EXISTS',
-        message:
-          'A withdrawal is already in progress for this receipt and is awaiting payment confirmation. Resume that one or cancel it before starting a new request.',
-        existing: {
-          id: existingForSameClient.id,
-          reference: existingForSameClient.reference,
-          quantity: existingForSameClient.quantity,
-          fee: existingForSameClient.totalFee,
-          plannedDate: existingForSameClient.plannedDate,
-          createdAt: existingForSameClient.createdAt,
-        },
-      });
-    }
-
-    // Available quantity = receipt.quantity minus the sum of OTHER live
-    // PENDING_PAYMENT withdrawals against this same receipt. We've already
-    // ruled out "the same client's row" above, so anything left here is
-    // genuinely someone else's reservation (rare but possible on shared
-    // accounts or admin-on-behalf races).
-    const available = await this.availableForWithdrawal(
+    // Fail fast, before any code is checked: a refused request leaves the
+    // client's code usable (AZ-09). The same checks run again under the
+    // receipt's row lock below, which is what makes them hold (B-2).
+    await this.assertReservable({
       tenantId,
-      sourceReceipt.id,
-      Number(sourceReceipt.quantity),
-    );
-    if (dto.quantity > available) {
-      throw new ConflictException({
-        code: 'INSUFFICIENT_AVAILABLE_QUANTITY',
-        message: `Only ${available} ${sourceReceipt.commodity.unitOfMeasure} available on this receipt — other pending withdrawals are reserving the rest.`,
-        available,
-        unit: sourceReceipt.commodity.unitOfMeasure,
-      });
-    }
+      clientId,
+      receiptId: sourceReceipt.id,
+      receiptQuantity: sourceReceipt.quantity,
+      quantity: dto.quantity,
+      unit: sourceReceipt.commodity.unitOfMeasure,
+    });
 
+    // The fee covers storage through the planned day (FEE-03, decision
+    // D-5), under the policy that applies now via the fallback chain
+    // (warehouse+commodity → warehouse → commodity → tenant default). Its
+    // terms are kept with the withdrawal for any late fee at dispatch.
     const policy = await this.storageFees.resolvePolicy(
       tenantId,
       sourceReceipt.warehouseId,
       sourceReceipt.commodityId,
     );
+    const feeTerms = feeTermsOf(policy);
     const storageFee = this.storageFees.calculateFee(
-      policy,
+      feeTerms,
       dto.quantity,
-      sourceReceipt.commodity.unitOfMeasure,
+      measureOf(sourceReceipt.commodity),
       sourceReceipt.dateOfDeposit,
-      new Date(),
-      sourceReceipt.commodity.standardBagWeightKg ?? undefined,
+      endOfPlannedDay(plannedDate),
     );
-    const totalFee = storageFee + HANDLING_FEE;
+    const handlingFee = await this.paymentSettings.handlingFee(tenantId);
+    const totalFee = storageFee.add(handlingFee);
+
+    // 2FA gate, on the receipt's owner, once the request itself checks out
+    // (AZ-09): a refused request leaves the code usable.
+    //  - client-initiated: nothing with 2FA off; else their PIN + an OTP
+    //  - WM on-behalf: always an OTP sent to the client, who reads it to
+    //    the WM, requested for this receipt (AZ-08)
+    const otp = await this.security.verifyTransactionAuth({
+      userId: clientId,
+      purpose: 'WITHDRAWAL',
+      pin: dto.pin,
+      otp: dto.otp,
+      isOnBehalf: opts.isOnBehalf,
+      // On-behalf, the code approves this quantity too (AZ-08).
+      resourceId: opts.isOnBehalf
+        ? onBehalfBinding(sourceReceipt.id, { quantity: dto.quantity })
+        : sourceReceipt.id,
+    });
 
     const withdrawalId = randomUUID();
+    const filedBy = actorUserId ?? clientId;
     // NOTE: the ledger.hold call deliberately does NOT happen here anymore.
     // We point the new Withdrawal row at the ORIGINAL receipt and let it
     // stay ACTIVE. The hold (and the receipt split into a HELD_WITHDRAWAL
     // child) is deferred to confirmPayment — so an abandoned create flow
     // never leaves the client's receipt tied up.
-    const withdrawal = await this.prisma.withdrawal.upsert({
-      where: { id: withdrawalId },
-      update: {},
-      create: {
-        id: withdrawalId,
-        reference: `W-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
-        receiptId: sourceReceipt.id,
-        clientId,
-        tenantId,
-        quantity: dto.quantity,
-        reason: dto.reason,
-        plannedDate: new Date(dto.plannedDate),
-        status: WithdrawalStatus.PENDING_PAYMENT,
-        storageFee,
-        handlingFee: HANDLING_FEE,
-        totalFee,
-      },
+    const withdrawal = await this.prisma.$transaction(async (tx) => {
+      // Two creates for one receipt (a double click, a retry, a second
+      // tab) queue here; the second then sees the first's reservation and
+      // is refused like any resubmit (B-2).
+      await lockReceiptForUpdate(tx, sourceReceipt.id, tenantId);
+      const current = await tx.receipt.findUniqueOrThrow({
+        where: { id: sourceReceipt.id },
+        select: {
+          status: true,
+          approvalStatus: true,
+          isParent: true,
+          quantity: true,
+        },
+      });
+      if (
+        current.status !== 'ACTIVE' ||
+        current.approvalStatus !== 'APPROVED' ||
+        current.isParent
+      ) {
+        throw new ReceiptNotTransactableException(
+          sourceReceipt.id,
+          current.isParent ? 'SPLIT' : current.status,
+          current.approvalStatus,
+        );
+      }
+      await this.assertReservable(
+        {
+          tenantId,
+          clientId,
+          receiptId: sourceReceipt.id,
+          receiptQuantity: current.quantity,
+          quantity: dto.quantity,
+          unit: sourceReceipt.commodity.unitOfMeasure,
+        },
+        tx,
+      );
+      await this.security.spendOtp(otp, tx);
+      const created = await tx.withdrawal.create({
+        data: {
+          id: withdrawalId,
+          reference: `W-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+          receiptId: sourceReceipt.id,
+          clientId,
+          tenantId,
+          quantity: dto.quantity,
+          reason: dto.reason,
+          plannedDate,
+          status: WithdrawalStatus.PENDING_PAYMENT,
+          storageFee,
+          handlingFee,
+          totalFee,
+          feeTerms: feeTerms as unknown as Prisma.InputJsonValue,
+          createdById: filedBy,
+        },
+      });
+      // Written with the request (AUD-01): who filed it, and for whom.
+      await tx.activityLog.create({
+        data: {
+          tenantId,
+          userId: filedBy,
+          action: 'withdrawal.requested',
+          entityType: 'WITHDRAWAL',
+          entityId: created.id,
+          description: `${created.reference}: ${dto.quantity} ${sourceReceipt.commodity.unitOfMeasure} of ${sourceReceipt.commodity.name} from receipt ${sourceReceipt.receiptNumber}${opts.isOnBehalf ? ', filed by a warehouse manager for the client' : ''}`,
+          metadata: {
+            clientId,
+            onBehalf: !!opts.isOnBehalf,
+            totalFee: totalFee.toFixed(2),
+          } as Prisma.InputJsonValue,
+        },
+      });
+      return created;
     });
 
     // ── Notifications ──────────────────────────────────────────────────────
     // Tenant admins enter the payment-confirmation queue; the client gets
-    // a "we received your request, fees TBD by admin" trail.
-    const summary = `${withdrawal.reference}: ${dto.quantity} ${sourceReceipt.commodity.unitOfMeasure} of ${sourceReceipt.commodity.name} (fee ₦${totalFee.toLocaleString()})`;
+    // a "we received your request" trail with the amount due.
+    const summary = `${withdrawal.reference}: ${dto.quantity} ${sourceReceipt.commodity.unitOfMeasure} of ${sourceReceipt.commodity.name} (fee ₦${totalFee.toNumber().toLocaleString()})`;
     void this.notifications.notifyTenantAdmins(tenantId, {
       type: 'WITHDRAWAL_REQUESTED',
       title: 'New withdrawal request',
@@ -471,7 +551,7 @@ export class WithdrawalsService {
       data: {
         reference: withdrawal.reference,
         quantity: dto.quantity,
-        totalFee,
+        totalFee: toNum(totalFee),
         warehouseId: sourceReceipt.warehouseId,
       },
     });
@@ -488,10 +568,21 @@ export class WithdrawalsService {
       id: withdrawal.id,
       reference: withdrawal.reference,
       status: withdrawal.status,
-      quantity: withdrawal.quantity,
-      fee: withdrawal.totalFee,
+      quantity: toNum(withdrawal.quantity),
+      fee: toNum(withdrawal.totalFee),
+      storageFee: toNum(withdrawal.storageFee),
+      handlingFee: toNum(withdrawal.handlingFee),
+      currency: withdrawal.currency,
       reason: withdrawal.reason,
       plannedDate: withdrawal.plannedDate,
+      // The fee covers storage up to here (FEE-03).
+      feeThrough: endOfPlannedDay(plannedDate),
+      // Where to pay (FEAT-02): the warehouse's account, else the
+      // organisation's; null when neither is set.
+      paymentDestination: await this.paymentSettings.destinationFor(
+        tenantId,
+        sourceReceipt.warehouseId,
+      ),
       // No held child yet — the receipt isn't split until payment is
       // confirmed. We surface the source receipt instead so the FE can
       // still link the row back to its inventory record.
@@ -532,44 +623,104 @@ export class WithdrawalsService {
     });
     if (!lien) return; // No matching lien — nothing to notify about.
 
-    const financierUsers = await this.prisma.user.findMany({
-      where: { financierOrgId: lien.financierOrgId, status: 'ACTIVE' },
+    // Once an hour per lien is enough: repeated attempts don't alert the
+    // bank again (R-70).
+    const recent = await this.prisma.notification.findFirst({
+      where: {
+        type: 'WITHDRAWAL_BLOCKED_BY_LIEN',
+        relatedEntityId: lien.id,
+        createdAt: { gt: new Date(Date.now() - 60 * 60 * 1000) },
+      },
       select: { id: true },
     });
-    await Promise.all(
-      financierUsers.map((u) =>
-        this.notifications
-          .notifyUser(u.id, {
-            tenantId,
-            type: 'WITHDRAWAL_BLOCKED_BY_LIEN',
-            title: 'Blocked withdrawal on liened stock',
-            body: `${lien.client.firstName} ${lien.client.lastName} attempted to withdraw against receipt ${lien.receipt.receiptNumber} which is under lien to your organisation.`,
-            relatedEntityType: 'lien',
-            relatedEntityId: lien.id,
-          })
-          .catch(() => undefined),
-      ),
-    );
+    if (recent) return;
+    await this.notifications.notifyFinancierOrg(lien.financierOrgId, {
+      tenantId,
+      type: 'WITHDRAWAL_BLOCKED_BY_LIEN',
+      title: 'Blocked withdrawal on liened stock',
+      body: `${lien.client.firstName} ${lien.client.lastName} attempted to withdraw against receipt ${lien.receipt.receiptNumber} which is under lien to your organisation.`,
+      relatedEntityType: 'lien',
+      relatedEntityId: lien.id,
+    });
   }
 
-  private async availableForWithdrawal(
-    tenantId: string,
-    receiptId: string,
-    receiptQuantity: number,
-  ): Promise<number> {
+  /**
+   * Refuses a withdrawal of `quantity` from a receipt when the client
+   * already has one awaiting payment on it (`PENDING_WITHDRAWAL_EXISTS`,
+   * which the FE resumes), or when other live reservations leave too little
+   * (`INSUFFICIENT_AVAILABLE_QUANTITY`). Runs in `tx` when given: the
+   * create transaction makes the check binding; without it, it's the early
+   * check.
+   */
+  private async assertReservable(
+    args: {
+      tenantId: string;
+      clientId: string;
+      receiptId: string;
+      receiptQuantity: Prisma.Decimal;
+      quantity: number;
+      unit: string;
+    },
+    tx?: Prisma.TransactionClient,
+  ): Promise<void> {
     const cutoff = new Date(
       Date.now() - PENDING_PAYMENT_TTL_MINUTES * 60 * 1000,
     );
-    const reserved = await this.prisma.withdrawal.aggregate({
-      where: {
-        tenantId,
-        receiptId,
-        status: WithdrawalStatus.PENDING_PAYMENT,
-        createdAt: { gt: cutoff },
+    const live = {
+      tenantId: args.tenantId,
+      receiptId: args.receiptId,
+      status: WithdrawalStatus.PENDING_PAYMENT,
+      createdAt: { gt: cutoff },
+    };
+    // The most common conflict: the same client's own request, from the
+    // back-then-forward wizard case. A distinct code lets the FE resume it.
+    const own = {
+      where: { ...live, clientId: args.clientId },
+      orderBy: { createdAt: 'desc' },
+      select: {
+        id: true,
+        reference: true,
+        quantity: true,
+        totalFee: true,
+        plannedDate: true,
+        createdAt: true,
       },
-      _sum: { quantity: true },
-    });
-    return receiptQuantity - (reserved._sum?.quantity ?? 0);
+    } satisfies Prisma.WithdrawalFindFirstArgs;
+    const existing = tx
+      ? await tx.withdrawal.findFirst(own)
+      : await this.prisma.withdrawal.findFirst(own);
+    if (existing) {
+      throw new ConflictException({
+        code: 'PENDING_WITHDRAWAL_EXISTS',
+        message:
+          'A withdrawal is already in progress for this receipt and is awaiting payment confirmation. Resume that one or cancel it before starting a new request.',
+        existing: {
+          id: existing.id,
+          reference: existing.reference,
+          quantity: toNum(existing.quantity),
+          fee: toNum(existing.totalFee),
+          plannedDate: existing.plannedDate,
+          createdAt: existing.createdAt,
+        },
+      });
+    }
+    // Anything else live is someone else's reservation (rare: shared
+    // accounts, or a manager acting for the client at the same time).
+    const sum = { where: live, _sum: { quantity: true } } as const;
+    const reserved = tx
+      ? await tx.withdrawal.aggregate(sum)
+      : await this.prisma.withdrawal.aggregate(sum);
+    const available = new Prisma.Decimal(args.receiptQuantity).sub(
+      reserved._sum?.quantity ?? 0,
+    );
+    if (available.lessThan(args.quantity)) {
+      throw new ConflictException({
+        code: 'INSUFFICIENT_AVAILABLE_QUANTITY',
+        message: `Only ${toNum(available)} ${args.unit} available on this receipt — other pending withdrawals are reserving the rest.`,
+        available: toNum(available),
+        unit: args.unit,
+      });
+    }
   }
 
   private async loadWithdrawal(tenantId: string, id: string) {
@@ -578,6 +729,104 @@ export class WithdrawalsService {
     });
     if (!w) throw new NotFoundException('Withdrawal not found');
     return w;
+  }
+
+  /**
+   * Who may act on a withdrawal before approval: its owning client, a
+   * tenant admin, or a warehouse manager currently assigned to the
+   * receipt's warehouse. Co-WMs at the same site can cover for each other —
+   * we don't require it to be the WM who filed the original request.
+   */
+  private async assertMayHandle(
+    tenantId: string,
+    w: { clientId: string; receiptId: string },
+    actorUserId: string,
+    actorRoles: string[],
+    action: string,
+  ) {
+    if (w.clientId === actorUserId) return;
+    if (actorRoles.includes('TENANT_ADMIN')) return;
+    if (actorRoles.includes('WAREHOUSE_MANAGER')) {
+      const assignment = await this.prisma.warehouseManagerAssignment.findFirst(
+        {
+          where: {
+            tenantId,
+            managerId: actorUserId,
+            unassignedAt: null,
+            warehouse: { receipts: { some: { id: w.receiptId } } },
+          },
+          select: { id: true },
+        },
+      );
+      if (assignment) return;
+    }
+    throw new ForbiddenException(
+      `Only the withdrawal owner, a tenant admin, or a warehouse manager assigned to the holding warehouse can ${action}`,
+    );
+  }
+
+  /**
+   * The client, or a manager at the receipt's warehouse, calls off a
+   * withdrawal before paying for it (FLOW-03). Nothing is held until payment
+   * is confirmed, so this only closes the request, the same way the expiry
+   * job does: REJECTED, with the reason. Conditional, so a payment
+   * confirmation racing it wins or loses cleanly.
+   */
+  async cancelWithdrawal(
+    tenantId: string,
+    withdrawalId: string,
+    actorUserId: string,
+    actorRoles: string[],
+    reason?: string,
+  ) {
+    const w = await this.loadWithdrawal(tenantId, withdrawalId);
+    await this.assertMayHandle(
+      tenantId,
+      w,
+      actorUserId,
+      actorRoles,
+      'cancel it',
+    );
+    const why = reason?.trim() || 'Cancelled before payment.';
+    // Who cancelled is the record of the cancellation, so it's written with
+    // it (AUD-01).
+    await this.prisma.$transaction(async (tx) => {
+      const moved = await tx.withdrawal.updateMany({
+        where: {
+          id: w.id,
+          tenantId,
+          status: WithdrawalStatus.PENDING_PAYMENT,
+        },
+        data: {
+          status: WithdrawalStatus.REJECTED,
+          rejectionReason: why,
+          rejectedById: actorUserId,
+        },
+      });
+      if (moved.count === 0) {
+        throw new ConflictException({
+          code: 'WITHDRAWAL_NOT_PENDING_PAYMENT',
+          message:
+            'Only a withdrawal still awaiting payment can be cancelled; ask a tenant admin to reject it.',
+        });
+      }
+      await tx.activityLog.create({
+        data: {
+          tenantId,
+          userId: actorUserId,
+          action: 'withdrawal.cancelled',
+          entityType: 'WITHDRAWAL',
+          entityId: w.id,
+          description: `${w.reference} was cancelled before payment: ${why}`,
+        },
+      });
+    });
+    return {
+      id: w.id,
+      reference: w.reference,
+      status: WithdrawalStatus.REJECTED,
+      rejectionReason: why,
+    };
   }
 
   async confirmPayment(
@@ -594,38 +843,13 @@ export class WithdrawalsService {
     // the depositor at the desk and are recording it for them). The admin's
     // `approve` step is still the actual money-arrived verification; this
     // call is only the "payment received" signal.
-    const isAdmin = actorRoles.some(
-      (r) => r === 'TENANT_ADMIN' || r === 'GLOBAL_ADMIN',
+    await this.assertMayHandle(
+      tenantId,
+      w,
+      actorUserId,
+      actorRoles,
+      'confirm payment',
     );
-    const isOwner = w.clientId === actorUserId;
-    let isWarehouseManagerAtHoldSite = false;
-    if (!isAdmin && !isOwner && actorRoles.includes('WAREHOUSE_MANAGER')) {
-      // Check the held receipt's warehouse against this WM's active
-      // assignments. Co-WMs at the same site can cover for each other —
-      // we don't require it to be the WM who filed the original request.
-      const heldReceipt = await this.prisma.receipt.findUnique({
-        where: { id: w.receiptId },
-        select: { warehouseId: true },
-      });
-      if (heldReceipt) {
-        const assignment =
-          await this.prisma.warehouseManagerAssignment.findFirst({
-            where: {
-              tenantId,
-              managerId: actorUserId,
-              warehouseId: heldReceipt.warehouseId,
-              unassignedAt: null,
-            },
-            select: { id: true },
-          });
-        isWarehouseManagerAtHoldSite = !!assignment;
-      }
-    }
-    if (!isAdmin && !isOwner && !isWarehouseManagerAtHoldSite) {
-      throw new ForbiddenException(
-        'Only the withdrawal owner, a tenant admin, or a warehouse manager assigned to the holding warehouse can confirm payment',
-      );
-    }
     if (w.status !== WithdrawalStatus.PENDING_PAYMENT) {
       throw new BadRequestException(
         `Withdrawal is not awaiting payment (status: ${w.status})`,
@@ -642,26 +866,78 @@ export class WithdrawalsService {
     // receipt for an overlapping quantity, ledger.hold rejects with an
     // InsufficientQuantity / state error — the FE surfaces it and the user
     // can resubmit. The original receipt's row hasn't been corrupted.
-    const { held } = await this.ledger.hold({
-      tenantId,
-      sourceReceiptId: w.receiptId,
-      quantity: w.quantity,
-      heldStatus: 'HELD_WITHDRAWAL',
-      txnType: 'WITHDRAWAL',
-      txnId: w.id,
-      actorUserId,
-      idempotencyKey: `WITHDRAWAL:${w.id}:hold`,
-    });
-
-    const updated = await this.prisma.withdrawal.update({
-      where: { id: withdrawalId },
-      // Re-point at the freshly minted held child so all downstream stages
-      // (approve, dispatch/consume) operate on the right node.
-      data: {
-        status: WithdrawalStatus.PAID_PENDING_APPROVAL,
-        receiptId: held.id,
+    // The status move and the hold commit together: a reject or expiry
+    // racing this call either wins first (and nothing is held) or finds
+    // the withdrawal already PAID_PENDING_APPROVAL with its goods held.
+    //
+    // The payment is recorded with the move (FEE-03, decision D-5): the
+    // amount due is what was paid, the fee is locked through the planned
+    // day, and the confirmer is kept.
+    const paidAt = new Date();
+    const updated = await withTransition(
+      this.prisma,
+      (tx) =>
+        tx.withdrawal.updateMany({
+          where: {
+            id: w.id,
+            tenantId,
+            status: WithdrawalStatus.PENDING_PAYMENT,
+          },
+          data: {
+            status: WithdrawalStatus.PAID_PENDING_APPROVAL,
+            paidAt,
+            paymentConfirmedById: actorUserId,
+          },
+        }),
+      () =>
+        new ConflictException({
+          code: 'WITHDRAWAL_NOT_PENDING_PAYMENT',
+          message: 'This withdrawal is no longer awaiting payment.',
+        }),
+      async (tx) => {
+        // Read inside the transaction: the quantity may have been edited
+        // since the first read.
+        const current = await tx.withdrawal.findUniqueOrThrow({
+          where: { id: w.id },
+        });
+        const { held } = await this.ledger.hold(
+          {
+            tenantId,
+            sourceReceiptId: current.receiptId,
+            quantity: current.quantity,
+            heldStatus: 'HELD_WITHDRAWAL',
+            txnType: 'WITHDRAWAL',
+            txnId: w.id,
+            actorUserId,
+            idempotencyKey: `WITHDRAWAL:${w.id}:hold`,
+          },
+          { tx },
+        );
+        await tx.activityLog.create({
+          data: {
+            tenantId,
+            userId: actorUserId,
+            action: 'withdrawal.payment_confirmed',
+            entityType: 'WITHDRAWAL',
+            entityId: w.id,
+            description: `${current.reference}: payment of ₦${current.totalFee.toNumber().toLocaleString()} confirmed`,
+            metadata: {
+              paidAmount: current.totalFee.toFixed(2),
+            } as Prisma.InputJsonValue,
+          },
+        });
+        // Re-point at the freshly minted held child so all downstream
+        // stages (approve, dispatch/consume) operate on the right node.
+        return tx.withdrawal.update({
+          where: { id: w.id },
+          data: {
+            receiptId: held.id,
+            paidAmount: current.totalFee,
+            feeLockedThrough: endOfPlannedDay(current.plannedDate),
+          },
+        });
       },
-    });
+    );
 
     void this.notifications.notifyTenantAdmins(tenantId, {
       type: 'WITHDRAWAL_PAYMENT_CONFIRMED',
@@ -683,31 +959,95 @@ export class WithdrawalsService {
       id: updated.id,
       reference: updated.reference,
       status: updated.status,
-      quantity: updated.quantity,
+      quantity: toNum(updated.quantity),
+      paidAmount: toNum(updated.paidAmount),
+      paidAt: updated.paidAt,
+      feeLockedThrough: updated.feeLockedThrough,
     };
   }
 
-  async approveWithdrawal(tenantId: string, withdrawalId: string, actorUserId?: string) {
+  async approveWithdrawal(
+    tenantId: string,
+    withdrawalId: string,
+    actorUserId: string,
+  ) {
     const w = await this.loadWithdrawal(tenantId, withdrawalId);
     if (w.status !== WithdrawalStatus.PAID_PENDING_APPROVAL) {
       throw new BadRequestException(
         `Withdrawal is not awaiting approval (status: ${w.status})`,
       );
     }
-    await this.ledger.approveHold({
-      tenantId,
-      heldReceiptId: w.receiptId,
-      actorUserId,
-      idempotencyKey: `WITHDRAWAL:${w.id}:approveHold`,
-    });
-    const updated = await this.prisma.withdrawal.update({
-      where: { id: withdrawalId },
-      data: {
-        status: WithdrawalStatus.APPROVED,
-        approvedById: actorUserId,
-        approvedAt: new Date(),
+    // Maker-checker (SEC-05): whoever confirmed the payment can't approve
+    // the withdrawal. The confirmation placed the hold, so its event names
+    // the confirmer.
+    const confirmation = await this.prisma.inventoryEvent.findFirst({
+      where: {
+        tenantId,
+        txnType: 'WITHDRAWAL',
+        txnId: w.id,
+        eventType: 'HOLD_PLACED',
       },
+      select: { actorUserId: true },
     });
+    if (
+      w.paymentConfirmedById === actorUserId ||
+      confirmation?.actorUserId === actorUserId
+    ) {
+      throw new ForbiddenException({
+        code: 'SELF_APPROVAL_NOT_ALLOWED',
+        message:
+          'You confirmed the payment for this withdrawal, so another administrator must approve it.',
+      });
+    }
+    const updated = await withTransition(
+      this.prisma,
+      (tx) =>
+        tx.withdrawal.updateMany({
+          where: {
+            id: w.id,
+            tenantId,
+            status: WithdrawalStatus.PAID_PENDING_APPROVAL,
+          },
+          data: {
+            status: WithdrawalStatus.APPROVED,
+            approvedById: actorUserId,
+            approvedAt: new Date(),
+          },
+        }),
+      () =>
+        new ConflictException({
+          code: 'WITHDRAWAL_NOT_AWAITING_APPROVAL',
+          message:
+            'This withdrawal was rejected or changed while your request was in flight.',
+        }),
+      async (tx) => {
+        const current = await tx.withdrawal.findUniqueOrThrow({
+          where: { id: w.id },
+        });
+        await this.ledger.approveHold(
+          {
+            tenantId,
+            heldReceiptId: current.receiptId,
+            expectedStatus: 'HELD_WITHDRAWAL',
+            expectedTxnId: w.id,
+            actorUserId,
+            idempotencyKey: `WITHDRAWAL:${w.id}:approveHold`,
+          },
+          { tx },
+        );
+        await tx.activityLog.create({
+          data: {
+            tenantId,
+            userId: actorUserId,
+            action: 'withdrawal.approved',
+            entityType: 'WITHDRAWAL',
+            entityId: w.id,
+            description: `${current.reference} was approved`,
+          },
+        });
+        return current;
+      },
+    );
 
     // Notify the client + the warehouse managers for this receipt's warehouse
     // (WM dispatch queue lights up).
@@ -759,43 +1099,83 @@ export class WithdrawalsService {
       throw new BadRequestException('Withdrawal is already completed');
     }
 
-    // Should we release a hold? Drive this from the ACTUAL receipt state,
-    // not from the withdrawal status. Holds-by-implication ("status >
-    // PENDING_PAYMENT") are unreliable across mixed code generations —
-    // checking the receipt is the source of truth.
-    const linkedReceipt = await this.prisma.receipt.findUnique({
-      where: { id: w.receiptId },
-      select: { id: true, status: true },
-    });
-    const needsRelease =
-      !!linkedReceipt &&
-      HELD_STATUSES.includes(linkedReceipt.status);
-
-    if (needsRelease) {
-      // Idempotent via the existing release-idempotency key — calling
-      // this twice for the same withdrawal is a no-op on the second hit.
-      await this.ledger.release({
-        tenantId,
-        heldReceiptId: w.receiptId,
-        actorUserId,
-        reason,
-        idempotencyKey: `WITHDRAWAL:${w.id}:release`,
-      });
-    }
-
-    // Only write to the Withdrawal row if it isn't already REJECTED.
-    // Notifications likewise only fire on the genuine state transition,
-    // so re-reject for an orphan cleanup doesn't double-ping the user.
-    const wasAlreadyRejected = w.status === WithdrawalStatus.REJECTED;
-    const updated = wasAlreadyRejected
-      ? w
-      : await this.prisma.withdrawal.update({
-          where: { id: withdrawalId },
+    // One transaction: move a live withdrawal to REJECTED, then release
+    // the goods if (and only if) this withdrawal still holds them. Whether
+    // to release is decided from the receipt inside the transaction, so a
+    // confirm or approve racing this call can't leave goods held under a
+    // REJECTED withdrawal.
+    const { updated, wasAlreadyRejected, needsRelease } =
+      await withSerializableTx(this.prisma, async (tx) => {
+        const moved = await tx.withdrawal.updateMany({
+          where: {
+            id: w.id,
+            tenantId,
+            status: {
+              in: [
+                WithdrawalStatus.PENDING_PAYMENT,
+                WithdrawalStatus.PAID_PENDING_APPROVAL,
+                WithdrawalStatus.APPROVED,
+              ],
+            },
+          },
           data: {
             status: WithdrawalStatus.REJECTED,
             rejectionReason: reason,
+            rejectedById: actorUserId ?? null,
           },
         });
+        const current = await tx.withdrawal.findUniqueOrThrow({
+          where: { id: w.id },
+        });
+        if (moved.count === 0 && current.status !== WithdrawalStatus.REJECTED) {
+          throw new ConflictException({
+            code: 'WITHDRAWAL_NOT_REJECTABLE',
+            message: `This withdrawal can no longer be rejected (status: ${current.status}).`,
+          });
+        }
+        if (moved.count > 0) {
+          await tx.activityLog.create({
+            data: {
+              tenantId,
+              userId: actorUserId ?? null,
+              action: 'withdrawal.rejected',
+              entityType: 'WITHDRAWAL',
+              entityId: w.id,
+              description: reason
+                ? `${current.reference} was rejected: ${reason}`
+                : `${current.reference} was rejected`,
+            },
+          });
+        }
+        // An already-REJECTED row may still hold goods from an older code
+        // path; re-rejecting releases them.
+        const leaf = await tx.receipt.findFirst({
+          where: { id: current.receiptId, tenantId },
+          select: { status: true, sourceTxnId: true },
+        });
+        const holdsGoods =
+          leaf?.status === 'HELD_WITHDRAWAL' &&
+          (!leaf.sourceTxnId || leaf.sourceTxnId === w.id);
+        if (holdsGoods) {
+          await this.ledger.release(
+            {
+              tenantId,
+              heldReceiptId: current.receiptId,
+              expectedStatus: 'HELD_WITHDRAWAL',
+              expectedTxnId: w.id,
+              actorUserId,
+              reason,
+              idempotencyKey: `WITHDRAWAL:${w.id}:release`,
+            },
+            { tx },
+          );
+        }
+        return {
+          updated: current,
+          wasAlreadyRejected: moved.count === 0,
+          needsRelease: holdsGoods,
+        };
+      });
 
     if (!wasAlreadyRejected) {
       void this.notifications.notifyUser(w.clientId, {
@@ -821,7 +1201,13 @@ export class WithdrawalsService {
     };
   }
 
-  /** Completion = CONSUME the held node (all-or-nothing). */
+  /**
+   * Completion = CONSUME the held node (all-or-nothing). The fee paid
+   * stands (FEE-03, decision D-5); collecting after the paid-for period
+   * adds a late fee, worked out from the terms the client was quoted
+   * (decision D-6), recorded on the withdrawal and told to the client. It
+   * doesn't hold up the dispatch.
+   */
   async completeWithdrawal(
     tenantId: string,
     withdrawalId: string,
@@ -833,53 +1219,86 @@ export class WithdrawalsService {
         `Withdrawal must be APPROVED before completion (status: ${w.status})`,
       );
     }
-    const consumed = await this.ledger.consume({
-      tenantId,
-      heldReceiptId: w.receiptId,
-      actorUserId,
-      idempotencyKey: `WITHDRAWAL:${w.id}:consume`,
-    });
-
-    // Recompute the storage fee against the actual dispatch date so any
-    // accrual between request and dispatch is properly billed. We use the
-    // currently active policy (in case it was updated since the request).
     const heldReceipt = await this.prisma.receipt.findFirstOrThrow({
-      where: { id: w.receiptId },
+      where: { id: w.receiptId, tenantId },
       include: { commodity: true },
     });
-    const policy = await this.storageFees.resolvePolicy(
+    const dispatchedAt = new Date();
+    const { terms, lockedThrough, lateFee } = await this.lateFeeAt(
       tenantId,
-      heldReceipt.warehouseId,
-      heldReceipt.commodityId,
+      w,
+      heldReceipt,
+      dispatchedAt,
     );
-    const finalStorageFee = this.storageFees.calculateFee(
-      policy,
-      w.quantity,
-      heldReceipt.commodity.unitOfMeasure,
-      heldReceipt.dateOfDeposit,
-      new Date(),
-      heldReceipt.commodity.standardBagWeightKg ?? undefined,
-    );
-    const finalTotalFee = finalStorageFee + w.handlingFee;
 
-    const updated = await this.prisma.withdrawal.update({
-      where: { id: withdrawalId },
-      data: {
-        status: WithdrawalStatus.COMPLETED,
-        storageFee: finalStorageFee,
-        totalFee: finalTotalFee,
-        feesBilledAt: new Date(),
+    // The goods leave and the withdrawal completes in one transaction.
+    const { updated, consumed } = await withTransition(
+      this.prisma,
+      (tx) =>
+        tx.withdrawal.updateMany({
+          where: {
+            id: w.id,
+            tenantId,
+            status: WithdrawalStatus.APPROVED,
+            receiptId: heldReceipt.id,
+          },
+          data: {
+            status: WithdrawalStatus.COMPLETED,
+            lateFee,
+            feeLockedThrough: lockedThrough,
+            feesBilledAt: dispatchedAt,
+            dispatchedAt,
+            dispatchedById: actorUserId ?? null,
+          },
+        }),
+      () =>
+        new ConflictException({
+          code: 'WITHDRAWAL_NOT_APPROVED',
+          message:
+            'This withdrawal was rejected or already dispatched while your request was in flight.',
+        }),
+      async (tx) => {
+        const consumed = await this.ledger.consume(
+          {
+            tenantId,
+            heldReceiptId: heldReceipt.id,
+            expectedStatus: 'HELD_WITHDRAWAL',
+            expectedTxnId: w.id,
+            actorUserId,
+            idempotencyKey: `WITHDRAWAL:${w.id}:consume`,
+          },
+          { tx },
+        );
+        const updated = await tx.withdrawal.findUniqueOrThrow({
+          where: { id: w.id },
+        });
+        await tx.activityLog.create({
+          data: {
+            tenantId,
+            userId: actorUserId ?? null,
+            action: 'withdrawal.dispatched',
+            entityType: 'WITHDRAWAL',
+            entityId: w.id,
+            description: lateFee.gt(0)
+              ? `${updated.reference} was dispatched, with a late fee of ₦${lateFee.toNumber().toLocaleString()}`
+              : `${updated.reference} was dispatched`,
+            metadata: { lateFee: lateFee.toFixed(2) } as Prisma.InputJsonValue,
+          },
+        });
+        return { updated, consumed };
       },
-    });
+    );
 
     void this.notifications.notifyUser(w.clientId, {
       tenantId,
       type: 'WITHDRAWAL_DISPATCHED',
       title: 'Withdrawal dispatched',
-      body: `${updated.reference} has been dispatched. Final fee: ₦${finalTotalFee.toLocaleString()}.`,
+      body: lateFee.gt(0)
+        ? `${updated.reference} has been dispatched. It was collected after the planned date, so a late fee of ₦${lateFee.toNumber().toLocaleString()} applies.`
+        : `${updated.reference} has been dispatched.`,
       relatedEntityType: 'withdrawal',
       relatedEntityId: updated.id,
-      data: { totalFee: finalTotalFee, storageFee: finalStorageFee },
+      data: { totalFee: toNum(updated.totalFee), lateFee: toNum(lateFee) },
     });
     void this.notifications.notifyTenantAdmins(tenantId, {
       type: 'WITHDRAWAL_DISPATCHED',
@@ -894,90 +1313,150 @@ export class WithdrawalsService {
         id: updated.id,
         reference: updated.reference,
         status: updated.status,
-        quantity: updated.quantity,
+        quantity: toNum(updated.quantity),
       },
       finalFees: {
-        storageFee: updated.storageFee,
-        handlingFee: updated.handlingFee,
-        totalFee: updated.totalFee,
+        storageFee: toNum(updated.storageFee),
+        handlingFee: toNum(updated.handlingFee),
+        totalFee: toNum(updated.totalFee),
+        paidAmount: toNum(updated.paidAmount),
+        // Owed on top of what was paid, for collecting late (FEE-02).
+        lateFee: toNum(lateFee),
+        feeLockedThrough: lockedThrough,
         billedAt: updated.feesBilledAt,
-        policy: {
-          id: policy.id,
-          feeType: policy.feeType,
-          rate: policy.rate,
-          billingFrequency: policy.billingFrequency,
-          currency: policy.currency,
-        },
+        policy: terms
+          ? {
+              id: terms.policyId,
+              feeType: terms.feeType,
+              rate: terms.rate,
+              billingFrequency: terms.billingFrequency,
+              gracePeriodDays: terms.gracePeriodDays,
+              latePenaltyPct: terms.latePenaltyPct,
+              currency: terms.currency,
+            }
+          : null,
       },
       consumedReceipt: consumed.receiptNumber,
     };
   }
 
   /**
-   * Project what the dispatch-time storage fee would be RIGHT NOW for a given
-   * withdrawal. Lets the WM (and the client) see the live fee before clicking
-   * dispatch. Compares against what was provisionally stored at request time.
+   * The late fee if the goods leave at `collectedAt` (FEE-02/03). Uses the
+   * terms kept with the withdrawal; one filed before they were kept uses
+   * the policy that applies now. Failing to price it (no policy any more,
+   * or the commodity lost the weight a per-bag fee needs) doesn't block
+   * dispatch: the late fee is then nothing.
+   */
+  private async lateFeeAt(
+    tenantId: string,
+    w: {
+      id: string;
+      quantity: Prisma.Decimal;
+      plannedDate: Date;
+      feeTerms: Prisma.JsonValue;
+      feeLockedThrough: Date | null;
+    },
+    receipt: {
+      warehouseId: string;
+      commodityId: string;
+      dateOfDeposit: Date;
+      commodity: Parameters<typeof measureOf>[0];
+    },
+    collectedAt: Date,
+  ): Promise<{
+    terms: FeeTerms | null;
+    lockedThrough: Date;
+    lateFee: Prisma.Decimal;
+  }> {
+    const lockedThrough = w.feeLockedThrough ?? endOfPlannedDay(w.plannedDate);
+    let terms = w.feeTerms as unknown as FeeTerms | null;
+    try {
+      terms ??= feeTermsOf(
+        await this.storageFees.resolvePolicy(
+          tenantId,
+          receipt.warehouseId,
+          receipt.commodityId,
+        ),
+      );
+      const lateFee = this.storageFees.lateFee(
+        terms,
+        w.quantity,
+        measureOf(receipt.commodity),
+        receipt.dateOfDeposit,
+        lockedThrough,
+        collectedAt,
+      );
+      return { terms, lockedThrough, lateFee };
+    } catch {
+      return { terms, lockedThrough, lateFee: new Prisma.Decimal(0) };
+    }
+  }
+
+  /**
+   * What dispatching RIGHT NOW would charge. The fee on the withdrawal
+   * stands (FEE-03); dispatching after the paid-for period adds the late
+   * fee (FEE-02), which `delta` shows. Lets the WM (and the client) see it
+   * before clicking dispatch.
    */
   async getFeeQuote(
     tenantId: string,
     withdrawalId: string,
-    forClientId?: string,
+    scope: AccessScope,
   ) {
     const w = await this.prisma.withdrawal.findFirst({
       where: {
         id: withdrawalId,
         tenantId,
-        ...(forClientId ? { clientId: forClientId } : {}),
+        ...heldRowScope(scope),
       },
       include: { receipt: { include: { commodity: true } } },
     });
     if (!w) throw new NotFoundException('Withdrawal not found');
 
-    const policy = await this.storageFees.resolvePolicy(
+    const now = new Date();
+    const { terms, lockedThrough, lateFee } = await this.lateFeeAt(
       tenantId,
-      w.receipt.warehouseId,
-      w.receipt.commodityId,
+      w,
+      w.receipt,
+      now,
     );
-    const projectedStorageFee = this.storageFees.calculateFee(
-      policy,
-      w.quantity,
-      w.receipt.commodity.unitOfMeasure,
-      w.receipt.dateOfDeposit,
-      new Date(),
-      w.receipt.commodity.standardBagWeightKg ?? undefined,
-    );
-    const projectedTotalFee = projectedStorageFee + w.handlingFee;
 
     return {
       currentlyOnRow: {
-        storageFee: w.storageFee,
-        handlingFee: w.handlingFee,
-        totalFee: w.totalFee,
+        storageFee: toNum(w.storageFee),
+        handlingFee: toNum(w.handlingFee),
+        totalFee: toNum(w.totalFee),
+        paidAmount: toNum(w.paidAmount),
         billedAt: w.feesBilledAt,
       },
       projectedAtNow: {
-        storageFee: projectedStorageFee,
-        handlingFee: w.handlingFee,
-        totalFee: projectedTotalFee,
-        computedAt: new Date(),
+        storageFee: toNum(w.storageFee),
+        handlingFee: toNum(w.handlingFee),
+        totalFee: toNum(w.totalFee.add(lateFee)),
+        lateFee: toNum(lateFee),
+        computedAt: now,
       },
-      delta: projectedStorageFee - w.storageFee,
-      policy: {
-        id: policy.id,
-        feeType: policy.feeType,
-        rate: policy.rate,
-        billingFrequency: policy.billingFrequency,
-        gracePeriodDays: policy.gracePeriodDays,
-        latePenaltyPct: policy.latePenaltyPct,
-        currency: policy.currency,
-      },
+      // The late fee dispatching now would add.
+      delta: toNum(lateFee),
+      feeLockedThrough: lockedThrough,
+      policy: terms
+        ? {
+            id: terms.policyId,
+            feeType: terms.feeType,
+            rate: terms.rate,
+            billingFrequency: terms.billingFrequency,
+            gracePeriodDays: terms.gracePeriodDays,
+            latePenaltyPct: terms.latePenaltyPct,
+            currency: terms.currency,
+          }
+        : null,
     };
   }
 
   /**
    * Edit a previously-filed withdrawal. Permission + state model:
    *
-   *   Caller is the OWNING client OR a TENANT_ADMIN/GLOBAL_ADMIN OR a WM
+   *   Caller is the OWNING client OR a TENANT_ADMIN OR a WM
    *   assigned to the held receipt's warehouse → permission OK.
    *
    *   PENDING_PAYMENT          → anyone above can edit (reason + plannedDate).
@@ -1015,9 +1494,7 @@ export class WithdrawalsService {
       );
     }
 
-    const isAdmin = args.actorRoles.some(
-      (r) => r === 'TENANT_ADMIN' || r === 'GLOBAL_ADMIN',
-    );
+    const isAdmin = args.actorRoles.includes('TENANT_ADMIN');
     const isOwner = w.clientId === args.actorUserId;
     let isAuthorizedWm = false;
     if (
@@ -1072,8 +1549,43 @@ export class WithdrawalsService {
     if (args.dto.plannedDate !== undefined) {
       const next = new Date(args.dto.plannedDate);
       if (next.toISOString() !== w.plannedDate.toISOString()) {
+        assertPlannedDateAhead(next);
         beforeAfter['plannedDate'] = { from: w.plannedDate, to: next };
         updateData.plannedDate = next;
+        // Before payment the fee follows the planned date (FEE-03). Once
+        // paid, it's locked through the date it was paid for, and a later
+        // collection is a late fee at dispatch.
+        if (w.status === WithdrawalStatus.PENDING_PAYMENT) {
+          const receipt = await this.prisma.receipt.findFirstOrThrow({
+            where: { id: w.receiptId, tenantId: args.tenantId },
+            include: { commodity: true },
+          });
+          const terms =
+            (w.feeTerms as unknown as FeeTerms | null) ??
+            feeTermsOf(
+              await this.storageFees.resolvePolicy(
+                args.tenantId,
+                receipt.warehouseId,
+                receipt.commodityId,
+              ),
+            );
+          const storageFee = this.storageFees.calculateFee(
+            terms,
+            w.quantity,
+            measureOf(receipt.commodity),
+            receipt.dateOfDeposit,
+            endOfPlannedDay(next),
+          );
+          const totalFee = storageFee.add(w.handlingFee);
+          if (!totalFee.eq(w.totalFee)) {
+            beforeAfter['totalFee'] = {
+              from: w.totalFee.toFixed(2),
+              to: totalFee.toFixed(2),
+            };
+            updateData.storageFee = storageFee;
+            updateData.totalFee = totalFee;
+          }
+        }
       }
     }
 
@@ -1136,23 +1648,34 @@ export class WithdrawalsService {
       id: updated.id,
       reference: updated.reference,
       status: updated.status,
+      fee: toNum(updated.totalFee),
       changedFields: Object.keys(beforeAfter),
       message: 'Withdrawal updated.',
     };
   }
 
-  async getWithdrawalDetail(tenantId: string, id: string, forClientId?: string) {
+  async getWithdrawalDetail(tenantId: string, id: string, scope: AccessScope) {
     const w = await this.prisma.withdrawal.findFirst({
       where: {
         id,
         tenantId,
-        ...(forClientId ? { clientId: forClientId } : {}),
+        ...heldRowScope(scope),
       },
       include: {
-        receipt: { include: { commodity: true, warehouse: true } },
+        receipt: {
+          include: {
+            commodity: true,
+            warehouse: { select: WAREHOUSE_PUBLIC_SELECT },
+          },
+        },
         client: {
           select: { id: true, firstName: true, lastName: true, email: true },
         },
+        createdBy: actorSelect,
+        paymentConfirmedBy: actorSelect,
+        approvedBy: actorSelect,
+        rejectedBy: actorSelect,
+        dispatchedBy: actorSelect,
       },
     });
     if (!w) throw new NotFoundException('Withdrawal not found');
@@ -1161,12 +1684,34 @@ export class WithdrawalsService {
       id: w.id,
       reference: w.reference,
       status: w.status,
-      quantity: w.quantity,
+      quantity: toNum(w.quantity),
       reason: w.reason,
       plannedDate: w.plannedDate,
-      storageFee: w.storageFee,
-      handlingFee: w.handlingFee,
-      totalFee: w.totalFee,
+      storageFee: toNum(w.storageFee),
+      handlingFee: toNum(w.handlingFee),
+      totalFee: toNum(w.totalFee),
+      currency: w.currency,
+      // The payment record (FEE-03) and any late fee at dispatch (FEE-02).
+      paidAmount: toNum(w.paidAmount),
+      paidAt: w.paidAt,
+      feeLockedThrough: w.feeLockedThrough,
+      lateFee: toNum(w.lateFee),
+      rejectionReason: w.rejectionReason,
+      approvedAt: w.approvedAt,
+      dispatchedAt: w.dispatchedAt,
+      // Who did what (AUD-01); null where no one did, or before this was kept.
+      actors: {
+        createdBy: actor(w.createdBy),
+        paymentConfirmedBy: actor(w.paymentConfirmedBy),
+        approvedBy: actor(w.approvedBy),
+        rejectedBy: actor(w.rejectedBy),
+        dispatchedBy: actor(w.dispatchedBy),
+      },
+      // Where to pay (FEAT-02).
+      paymentDestination: await this.paymentSettings.destinationFor(
+        tenantId,
+        w.receipt.warehouseId,
+      ),
       receipt: {
         id: w.receipt.id,
         receiptNumber: w.receipt.receiptNumber,

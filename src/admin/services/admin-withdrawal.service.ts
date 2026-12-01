@@ -1,7 +1,9 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+import { USER_SUMMARY_SELECT } from '../../common/projections';
 import { WithdrawalsService } from '../../withdrawals/withdrawals.service';
 import { WithdrawalStatus } from '@prisma/client';
+import { toNum } from '../../common/decimal';
 
 /**
  * Tenant-admin approve/reject of withdrawals. Delegates to the ledger-wired
@@ -35,15 +37,25 @@ export class AdminWithdrawalService {
   }
 
   async getPendingWithdrawals(tenantId: string) {
-    return this.prisma.withdrawal.findMany({
+    const rows = await this.prisma.withdrawal.findMany({
       where: {
         tenantId,
         status: WithdrawalStatus.PAID_PENDING_APPROVAL,
       },
       include: {
         receipt: { include: { commodity: true } },
-        client: true,
+        client: { select: USER_SUMMARY_SELECT },
       },
     });
+    // Amounts as numbers, as before (DATA-01).
+    return rows.map((w) => ({
+      ...w,
+      quantity: toNum(w.quantity),
+      storageFee: toNum(w.storageFee),
+      handlingFee: toNum(w.handlingFee),
+      totalFee: toNum(w.totalFee),
+      paidAmount: toNum(w.paidAmount),
+      lateFee: toNum(w.lateFee),
+    }));
   }
 }

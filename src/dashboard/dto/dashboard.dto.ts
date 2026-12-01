@@ -41,10 +41,17 @@ export class DashboardSummaryDto {
 
 export class CommodityBreakdownDto {
   @ApiProperty()
+  commodityId!: string;
+
+  @ApiProperty()
   name!: string;
 
   @ApiProperty()
   quantity!: number;
+
+  /** The commodity's unit; rows in different units don't add up (API-08). */
+  @ApiProperty()
+  unit!: string;
 }
 
 export class ActivityTrendDto {

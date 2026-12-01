@@ -6,12 +6,35 @@ import {
   NotFoundException,
 } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
-import { LoanStatus } from '@prisma/client';
+import { LoanStatus, Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { WAREHOUSE_PUBLIC_SELECT } from '../common/projections';
+import { toNum } from '../common/decimal';
 import { InventoryLedgerService } from '../inventory/inventory-ledger.service';
+import { withSerializableTx, withTransition } from '../inventory/inventory.tx';
 import { NotificationsService } from '../notifications/notifications.service';
 import { SecurityService } from '../security/security.service';
+import { onBehalfBinding } from '../security/otp-binding';
 import { CalculateLoanDto, CreateLoanDto, EditLoanDto } from './dto/loans.dto';
+import { AccessScope, heldRowScope } from '../common/access-scope';
+
+/** Interest and instalment in exact decimals, to 2 places (DATA-01). */
+function loanTerms(
+  amount: Prisma.Decimal | number,
+  ratePct: Prisma.Decimal | number,
+  tenureMonths: number,
+) {
+  const principal = new Prisma.Decimal(amount);
+  const totalInterest = principal
+    .mul(ratePct)
+    .div(100)
+    .toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP);
+  const monthlyPayment = principal
+    .add(totalInterest)
+    .div(tenureMonths)
+    .toDecimalPlaces(2, Prisma.Decimal.ROUND_HALF_UP);
+  return { totalInterest, monthlyPayment };
+}
 
 @Injectable()
 export class LoansService {
@@ -78,11 +101,14 @@ export class LoansService {
       throw new BadRequestException('Loan amount must be greater than zero');
     }
     const tenureMonths = financier.maxTenure;
-    const totalInterest = (dto.amount * financier.interestRate) / 100;
-    const monthlyPayment = (dto.amount + totalInterest) / tenureMonths;
+    const { totalInterest, monthlyPayment } = loanTerms(
+      dto.amount,
+      financier.interestRate,
+      tenureMonths,
+    );
     return {
-      totalInterest,
-      monthlyPayment,
+      totalInterest: toNum(totalInterest),
+      monthlyPayment: toNum(monthlyPayment),
       tenureMonths,
       interestRate: financier.interestRate,
     };
@@ -96,17 +122,10 @@ export class LoansService {
     actorUserId?: string,
     opts: { isOnBehalf?: boolean } = {},
   ) {
-    // 2FA gate — see WithdrawalsService.createWithdrawalRequest for semantics.
-    await this.security.assertTransactionAuth({
-      userId: clientId,
-      purpose: 'LOAN',
-      pin: dto.pin,
-      otp: dto.otp,
-      isOnBehalf: opts.isOnBehalf,
-    });
-
+    // Only the borrower's own receipt (SEC-03): the caller themselves, or
+    // the client a warehouse manager acts for. Anything else is "not found".
     const receipt = await this.prisma.receipt.findFirst({
-      where: { id: dto.receiptId, tenantId },
+      where: { id: dto.receiptId, tenantId, clientId },
     });
     if (!receipt) throw new NotFoundException('Receipt not found');
 
@@ -118,40 +137,76 @@ export class LoansService {
       throw new BadRequestException('Loan amount must be greater than zero');
     }
 
-    const tenureMonths = financier.maxTenure;
-    const totalInterest = (dto.amount * financier.interestRate) / 100;
-    const monthlyPayment = (dto.amount + totalInterest) / tenureMonths;
-
-    const loanId = randomUUID();
-    const { held } = await this.ledger.hold({
-      tenantId,
-      sourceReceiptId: receipt.id,
-      quantity: receipt.quantity,
-      heldStatus: 'HELD_LOAN',
-      txnType: 'LOAN',
-      txnId: loanId,
-      actorUserId: actorUserId ?? clientId,
-      idempotencyKey: `LOAN:${loanId}:hold`,
+    // 2FA gate on the receipt's owner — see
+    // WithdrawalsService.createWithdrawalRequest for semantics. The code is
+    // spent with the loan, so a refused request leaves it usable.
+    const otp = await this.security.verifyTransactionAuth({
+      userId: clientId,
+      purpose: 'LOAN',
+      pin: dto.pin,
+      otp: dto.otp,
+      isOnBehalf: opts.isOnBehalf,
+      // On-behalf, the code approves this amount too (AZ-08).
+      resourceId: opts.isOnBehalf
+        ? onBehalfBinding(receipt.id, { amount: dto.amount })
+        : receipt.id,
     });
 
-    const loan = await this.prisma.loan.upsert({
-      where: { id: loanId },
-      update: {},
-      create: {
-        id: loanId,
-        reference: `L-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
-        receiptId: held.id,
-        clientId,
-        tenantId,
-        financierId: financier.id,
-        amount: dto.amount,
-        interestRate: financier.interestRate,
-        tenureMonths,
-        totalInterest,
-        monthlyPayment,
-        status: LoanStatus.PENDING,
-        notes: dto.notes,
-      },
+    const tenureMonths = financier.maxTenure;
+    const { totalInterest, monthlyPayment } = loanTerms(
+      dto.amount,
+      financier.interestRate,
+      tenureMonths,
+    );
+
+    const loanId = randomUUID();
+    // Hold and loan record commit together, so goods are never held
+    // without a loan that can release them.
+    const { held, loan } = await withSerializableTx(this.prisma, async (tx) => {
+      await this.security.spendOtp(otp, tx);
+      const { held } = await this.ledger.hold(
+        {
+          tenantId,
+          sourceReceiptId: receipt.id,
+          quantity: receipt.quantity,
+          heldStatus: 'HELD_LOAN',
+          txnType: 'LOAN',
+          txnId: loanId,
+          actorUserId: actorUserId ?? clientId,
+          idempotencyKey: `LOAN:${loanId}:hold`,
+        },
+        { tx },
+      );
+      const loan = await tx.loan.create({
+        data: {
+          id: loanId,
+          reference: `L-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+          receiptId: held.id,
+          clientId,
+          tenantId,
+          financierId: financier.id,
+          amount: dto.amount,
+          interestRate: financier.interestRate,
+          tenureMonths,
+          totalInterest,
+          monthlyPayment,
+          status: LoanStatus.PENDING,
+          notes: dto.notes,
+        },
+      });
+      // Who filed it, and for whom (AUD-01).
+      await tx.activityLog.create({
+        data: {
+          tenantId,
+          userId: actorUserId ?? clientId,
+          action: 'loan.requested',
+          entityType: 'LOAN',
+          entityId: loan.id,
+          description: `${loan.reference}: ₦${dto.amount.toLocaleString()} via ${financier.name}${opts.isOnBehalf ? ', filed by a warehouse manager for the client' : ''}`,
+          metadata: { clientId, onBehalf: !!opts.isOnBehalf },
+        },
+      });
+      return { held, loan };
     });
 
     void this.notifications.notifyTenantAdmins(tenantId, {
@@ -179,9 +234,9 @@ export class LoansService {
       id: loan.id,
       reference: loan.reference,
       status: loan.status,
-      amount: loan.amount,
-      totalInterest: loan.totalInterest,
-      monthlyPayment: loan.monthlyPayment,
+      amount: toNum(loan.amount),
+      totalInterest: toNum(loan.totalInterest),
+      monthlyPayment: toNum(loan.monthlyPayment),
       tenureMonths: loan.tenureMonths,
       pledgedReceiptId: held.id,
     };
@@ -198,47 +253,113 @@ export class LoansService {
     if (loan.status !== LoanStatus.PENDING) {
       throw new BadRequestException(`Loan is not pending (status: ${loan.status})`);
     }
-    await this.ledger.approveHold({
-      tenantId,
-      heldReceiptId: loan.receiptId,
-      actorUserId,
-      idempotencyKey: `LOAN:${loan.id}:approveHold`,
-    });
-    const updated = await this.prisma.loan.update({
-      where: { id: loanId },
-      data: { status: LoanStatus.ACTIVE, approvedAt: new Date() },
-    });
+    const updated = await withTransition(
+      this.prisma,
+      (tx) =>
+        tx.loan.updateMany({
+          where: { id: loan.id, tenantId, status: LoanStatus.PENDING },
+          data: { status: LoanStatus.ACTIVE, approvedAt: new Date() },
+        }),
+      () =>
+        new ConflictException({
+          code: 'LOAN_STATE_CHANGED',
+          message:
+            'This loan was decided or changed while your request was in flight.',
+        }),
+      async (tx) => {
+        await this.ledger.approveHold(
+          {
+            tenantId,
+            heldReceiptId: loan.receiptId,
+            expectedStatus: 'HELD_LOAN',
+            expectedTxnId: loan.id,
+            actorUserId,
+            idempotencyKey: `LOAN:${loan.id}:approveHold`,
+          },
+          { tx },
+        );
+        await tx.activityLog.create({
+          data: {
+            tenantId,
+            userId: actorUserId ?? null,
+            action: 'loan.approved',
+            entityType: 'LOAN',
+            entityId: loan.id,
+            description: `${loan.reference} was approved`,
+          },
+        });
+        return tx.loan.findUniqueOrThrow({ where: { id: loan.id } });
+      },
+    );
     void this.notifications.notifyUser(loan.clientId, {
       tenantId,
       type: 'LOAN_APPROVED',
       title: 'Loan approved',
-      body: `${updated.reference}: ₦${loan.amount.toLocaleString()} is now active.`,
+      body: `${updated.reference}: ₦${toNum(loan.amount).toLocaleString()} is now active.`,
       relatedEntityType: 'loan',
       relatedEntityId: updated.id,
     });
     return { id: updated.id, status: updated.status };
   }
 
-  async rejectLoan(tenantId: string, loanId: string, actorUserId?: string) {
+  async rejectLoan(
+    tenantId: string,
+    loanId: string,
+    actorUserId?: string,
+    reason?: string,
+  ) {
     const loan = await this.loadLoan(tenantId, loanId);
     if (loan.status !== LoanStatus.PENDING) {
       throw new BadRequestException(`Loan is not pending (status: ${loan.status})`);
     }
-    await this.ledger.release({
-      tenantId,
-      heldReceiptId: loan.receiptId,
-      actorUserId,
-      idempotencyKey: `LOAN:${loan.id}:release`,
-    });
-    const updated = await this.prisma.loan.update({
-      where: { id: loanId },
-      data: { status: LoanStatus.REJECTED },
-    });
+    const updated = await withTransition(
+      this.prisma,
+      (tx) =>
+        tx.loan.updateMany({
+          where: { id: loan.id, tenantId, status: LoanStatus.PENDING },
+          data: { status: LoanStatus.REJECTED },
+        }),
+      () =>
+        new ConflictException({
+          code: 'LOAN_STATE_CHANGED',
+          message:
+            'This loan was decided or changed while your request was in flight.',
+        }),
+      async (tx) => {
+        await this.ledger.release(
+          {
+            tenantId,
+            heldReceiptId: loan.receiptId,
+            expectedStatus: 'HELD_LOAN',
+            expectedTxnId: loan.id,
+            actorUserId,
+            reason,
+            idempotencyKey: `LOAN:${loan.id}:release`,
+          },
+          { tx },
+        );
+        await tx.activityLog.create({
+          data: {
+            tenantId,
+            userId: actorUserId ?? null,
+            action: 'loan.rejected',
+            entityType: 'LOAN',
+            entityId: loan.id,
+            description: reason
+              ? `${loan.reference} was rejected: ${reason}`
+              : `${loan.reference} was rejected`,
+          },
+        });
+        return tx.loan.findUniqueOrThrow({ where: { id: loan.id } });
+      },
+    );
     void this.notifications.notifyUser(loan.clientId, {
       tenantId,
       type: 'LOAN_REJECTED',
       title: 'Loan rejected',
-      body: `${updated.reference} was rejected.`,
+      body: reason
+        ? `${updated.reference} was rejected. Reason: ${reason}`
+        : `${updated.reference} was rejected.`,
       relatedEntityType: 'loan',
       relatedEntityId: updated.id,
     });
@@ -250,16 +371,47 @@ export class LoansService {
     if (loan.status !== LoanStatus.ACTIVE) {
       throw new BadRequestException(`Loan is not active (status: ${loan.status})`);
     }
-    const released = await this.ledger.release({
-      tenantId,
-      heldReceiptId: loan.receiptId,
-      actorUserId,
-      idempotencyKey: `LOAN:${loan.id}:repay-release`,
-    });
-    const updated = await this.prisma.loan.update({
-      where: { id: loanId },
-      data: { status: LoanStatus.REPAID, repaidAt: new Date() },
-    });
+    const { released, updated } = await withTransition(
+      this.prisma,
+      (tx) =>
+        tx.loan.updateMany({
+          where: { id: loan.id, tenantId, status: LoanStatus.ACTIVE },
+          data: { status: LoanStatus.REPAID, repaidAt: new Date() },
+        }),
+      () =>
+        new ConflictException({
+          code: 'LOAN_STATE_CHANGED',
+          message:
+            'This loan was decided or changed while your request was in flight.',
+        }),
+      async (tx) => {
+        const released = await this.ledger.release(
+          {
+            tenantId,
+            heldReceiptId: loan.receiptId,
+            expectedStatus: 'HELD_LOAN',
+            expectedTxnId: loan.id,
+            actorUserId,
+            idempotencyKey: `LOAN:${loan.id}:repay-release`,
+          },
+          { tx },
+        );
+        const updated = await tx.loan.findUniqueOrThrow({
+          where: { id: loan.id },
+        });
+        await tx.activityLog.create({
+          data: {
+            tenantId,
+            userId: actorUserId ?? null,
+            action: 'loan.repaid',
+            entityType: 'LOAN',
+            entityId: loan.id,
+            description: `${loan.reference} was marked repaid`,
+          },
+        });
+        return { released, updated };
+      },
+    );
     void this.notifications.notifyUser(loan.clientId, {
       tenantId,
       type: 'LOAN_REPAID',
@@ -285,7 +437,7 @@ export class LoansService {
   /**
    * Edit a previously-filed loan. Permission + state model:
    *
-   *   Caller is the OWNING client OR a TENANT_ADMIN/GLOBAL_ADMIN OR a WM
+   *   Caller is the OWNING client OR a TENANT_ADMIN OR a WM
    *   assigned to the pledged receipt's warehouse → permission OK.
    *
    *   PENDING       → anyone above can edit (amount, financierId, notes).
@@ -323,9 +475,7 @@ export class LoansService {
       );
     }
 
-    const isAdmin = args.actorRoles.some(
-      (r) => r === 'TENANT_ADMIN' || r === 'GLOBAL_ADMIN',
-    );
+    const isAdmin = args.actorRoles.includes('TENANT_ADMIN');
     const isOwner = loan.clientId === args.actorUserId;
     let isAuthorizedWm = false;
     if (
@@ -400,8 +550,11 @@ export class LoansService {
       };
       updateData.financierId = args.dto.financierId;
     }
-    if (args.dto.amount !== undefined && args.dto.amount !== loan.amount) {
-      beforeAfter['amount'] = { from: loan.amount, to: args.dto.amount };
+    if (args.dto.amount !== undefined && !loan.amount.eq(args.dto.amount)) {
+      beforeAfter['amount'] = {
+        from: toNum(loan.amount),
+        to: args.dto.amount,
+      };
       updateData.amount = args.dto.amount;
     }
     if (
@@ -417,17 +570,21 @@ export class LoansService {
     const amountChanged = updateData.amount !== undefined;
     const financierChanged = updateData.financierId !== undefined;
     if (amountChanged || financierChanged) {
-      const interestRate =
-        nextFinancier?.interestRate ?? loan.interestRate;
+      const interestRate = new Prisma.Decimal(
+        nextFinancier?.interestRate ?? loan.interestRate,
+      );
       const tenureMonths =
         nextFinancier?.maxTenure ?? loan.tenureMonths;
       const principal = updateData.amount ?? loan.amount;
-      const totalInterest = (principal * interestRate) / 100;
-      const monthlyPayment = (principal + totalInterest) / tenureMonths;
-      if (interestRate !== loan.interestRate) {
+      const { totalInterest, monthlyPayment } = loanTerms(
+        principal,
+        interestRate,
+        tenureMonths,
+      );
+      if (!interestRate.eq(loan.interestRate)) {
         beforeAfter['interestRate'] = {
-          from: loan.interestRate,
-          to: interestRate,
+          from: toNum(loan.interestRate),
+          to: toNum(interestRate),
         };
         updateData.interestRate = interestRate;
       }
@@ -438,17 +595,17 @@ export class LoansService {
         };
         updateData.tenureMonths = tenureMonths;
       }
-      if (totalInterest !== loan.totalInterest) {
+      if (!totalInterest.eq(loan.totalInterest)) {
         beforeAfter['totalInterest'] = {
-          from: loan.totalInterest,
-          to: totalInterest,
+          from: toNum(loan.totalInterest),
+          to: toNum(totalInterest),
         };
         updateData.totalInterest = totalInterest;
       }
-      if (monthlyPayment !== loan.monthlyPayment) {
+      if (!monthlyPayment.eq(loan.monthlyPayment)) {
         beforeAfter['monthlyPayment'] = {
-          from: loan.monthlyPayment,
-          to: monthlyPayment,
+          from: toNum(loan.monthlyPayment),
+          to: toNum(monthlyPayment),
         };
         updateData.monthlyPayment = monthlyPayment;
       }
@@ -517,15 +674,20 @@ export class LoansService {
     };
   }
 
-  async getLoanDetail(tenantId: string, id: string, forClientId?: string) {
+  async getLoanDetail(tenantId: string, id: string, scope: AccessScope) {
     const loan = await this.prisma.loan.findFirst({
       where: {
         id,
         tenantId,
-        ...(forClientId ? { clientId: forClientId } : {}),
+        ...heldRowScope(scope),
       },
       include: {
-        receipt: { include: { commodity: true, warehouse: true } },
+        receipt: {
+          include: {
+            commodity: true,
+            warehouse: { select: WAREHOUSE_PUBLIC_SELECT },
+          },
+        },
         financier: true,
         client: {
           select: { id: true, firstName: true, lastName: true, email: true },
@@ -538,11 +700,11 @@ export class LoansService {
       id: loan.id,
       reference: loan.reference,
       status: loan.status,
-      amount: loan.amount,
-      interestRate: loan.interestRate,
+      amount: toNum(loan.amount),
+      interestRate: toNum(loan.interestRate),
       tenureMonths: loan.tenureMonths,
-      totalInterest: loan.totalInterest,
-      monthlyPayment: loan.monthlyPayment,
+      totalInterest: toNum(loan.totalInterest),
+      monthlyPayment: toNum(loan.monthlyPayment),
       notes: loan.notes,
       approvedAt: loan.approvedAt,
       repaidAt: loan.repaidAt,

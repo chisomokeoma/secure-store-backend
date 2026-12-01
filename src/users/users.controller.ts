@@ -8,12 +8,21 @@ import {
   HttpStatus,
   UseGuards,
 } from '@nestjs/common';
-import { ApiTags, ApiOperation, ApiResponse, ApiBearerAuth } from '@nestjs/swagger';
+import { Throttle } from '@nestjs/throttler';
+import { PASSWORD_RECHECK } from '../common/throttling/limits';
+import {
+  ApiTags,
+  ApiOperation,
+  ApiResponse,
+  ApiBearerAuth,
+} from '@nestjs/swagger';
 import { UsersService } from './users.service';
 import {
   UpdateProfileDto,
   ChangePasswordDto,
+  UpdateUserPreferencesDto,
   UserPreferencesDto,
+  AcceptTermsDto,
 } from './dto/users.dto';
 import { UserProfileDto, BaseResponseDto } from '../auth/dto/auth.dto';
 import { JwtAuthGuard } from '../auth/jwt.guard';
@@ -29,17 +38,32 @@ export class UsersController {
   @Get('me')
   @ApiOperation({ summary: 'Get current user profile' })
   @ApiResponse({ status: 200, type: UserProfileDto })
-  getMe(@CurrentUser('id') userId: string) {
-    return this.usersService.getMe(userId);
+  getMe(
+    @CurrentUser('id') userId: string,
+    @CurrentUser('roles') tokenRoles: string[],
+    @CurrentUser('warehouseId') deskWarehouseId?: string,
+  ) {
+    return this.usersService.getMe(userId, tokenRoles, deskWarehouseId);
   }
 
   @Patch('me')
   @ApiOperation({ summary: 'Update user profile' })
   @ApiResponse({ status: 200, type: UserProfileDto })
-  updateMe(@CurrentUser('id') userId: string, @Body() body: UpdateProfileDto) {
-    return this.usersService.updateMe(body, userId);
+  updateMe(
+    @CurrentUser('id') userId: string,
+    @CurrentUser('roles') tokenRoles: string[],
+    @Body() body: UpdateProfileDto,
+    @CurrentUser('warehouseId') deskWarehouseId?: string,
+  ) {
+    return this.usersService.updateMe(
+      body,
+      userId,
+      tokenRoles,
+      deskWarehouseId,
+    );
   }
 
+  @Throttle(PASSWORD_RECHECK)
   @Post('me/change-password')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
@@ -49,6 +73,7 @@ export class UsersController {
   @ApiResponse({ status: 200, type: BaseResponseDto })
   changePassword(
     @CurrentUser('id') userId: string,
+    @CurrentUser('sessionId') sessionId: string,
     @Body() body: ChangePasswordDto,
   ) {
     return this.usersService.changePassword(
@@ -56,7 +81,17 @@ export class UsersController {
       body.currentPassword,
       body.newPassword,
       body.otp,
+      sessionId,
     );
+  }
+
+  @Post('me/accept-terms')
+  @ApiOperation({
+    summary:
+      'Accept the privacy notice and terms (S-3). Send the version shown (GET /users/me: termsAcceptance.version); a different one answers 400 TERMS_VERSION_MISMATCH.',
+  })
+  acceptTerms(@CurrentUser('id') userId: string, @Body() body: AcceptTermsDto) {
+    return this.usersService.acceptTerms(userId, body.version);
   }
 
   @Get('me/preferences')
@@ -71,7 +106,7 @@ export class UsersController {
   @ApiResponse({ status: 200, type: UserPreferencesDto })
   updatePreferences(
     @CurrentUser('id') userId: string,
-    @Body() body: Partial<UserPreferencesDto>,
+    @Body() body: UpdateUserPreferencesDto,
   ) {
     return this.usersService.updatePreferences(userId, body);
   }

@@ -63,6 +63,9 @@ export class LocalDiskStorageProvider implements StorageProvider {
       if (err?.code === 'ENOENT') throw new StorageNotFoundError(key);
       throw err;
     }
+    // Only regular files can be streamed; reading a folder fails after the
+    // response has started (R-01).
+    if (!stat.isFile()) throw new StorageNotFoundError(key);
     return {
       stream: createReadStream(fullPath),
       size: stat.size,

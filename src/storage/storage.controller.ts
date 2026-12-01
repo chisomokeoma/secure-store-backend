@@ -2,11 +2,15 @@ import {
   BadRequestException,
   Controller,
   Get,
+  Headers,
+  HttpStatus,
+  Logger,
   NotFoundException,
   Param,
   Post,
   Query,
   Res,
+  StreamableFile,
   UploadedFile,
   UseGuards,
   UseInterceptors,
@@ -22,7 +26,10 @@ import type { Response } from 'express';
 import { JwtAuthGuard } from '../auth/jwt.guard';
 import { CurrentUser } from '../common/decorators/user.decorator';
 import { StorageService } from './storage.service';
+import { StorageAccessService } from './storage-access.service';
+import { effectiveRoles } from '../common/scope.util';
 import {
+  isStoredFileKey,
   StorageKind,
   StorageNotFoundError,
   STORAGE_KIND_CONFIG,
@@ -62,7 +69,12 @@ const VALID_KINDS: readonly StorageKind[] = Object.keys(
 @ApiTags('Storage')
 @Controller()
 export class StorageController {
-  constructor(private readonly storage: StorageService) {}
+  private readonly log = new Logger(StorageController.name);
+
+  constructor(
+    private readonly storage: StorageService,
+    private readonly access: StorageAccessService,
+  ) {}
 
   @Post('storage/upload')
   @ApiBearerAuth()
@@ -90,6 +102,9 @@ export class StorageController {
       throw new BadRequestException(
         `Invalid kind "${kind}". Allowed: ${VALID_KINDS.join(', ')}.`,
       );
+    }
+    if (subjectUserId) {
+      await this.storage.assertSubjectUser(subjectUserId, tenantId);
     }
     return this.storage.upload({
       file: {
@@ -119,26 +134,60 @@ export class StorageController {
   })
   async serve(
     @Param('key') key: string | string[],
-    @Res() res: Response,
-  ) {
+    @Res({ passthrough: true }) res: Response,
+    @CurrentUser() user: { id: string; tenantId: string; roles?: string[] },
+    @Headers('x-active-role') activeRole?: string,
+  ): Promise<StreamableFile> {
     // Nest's wildcard param hands you an array (one per path segment) on
     // newer versions and a single string on older ones — accept either.
     const flatKey = Array.isArray(key) ? key.join('/') : key;
     if (!flatKey || flatKey.includes('..')) {
       throw new BadRequestException('Invalid file key.');
     }
+    // Only the keys uploads are given; a folder or guessed name is a 404
+    // like any other file the caller can't see (R-01).
+    if (!isStoredFileKey(flatKey)) {
+      throw new NotFoundException('File not found');
+    }
+    // Only files the caller can see a use of (SEC-07); 404 otherwise.
+    await this.access.assertCanRead(
+      {
+        id: user.id,
+        tenantId: user.tenantId,
+        roles: effectiveRoles(user.roles, activeRole),
+      },
+      flatKey,
+    );
+    let obj: Awaited<ReturnType<StorageService['get']>>;
     try {
-      const obj = await this.storage.get(flatKey);
-      res.setHeader('Content-Type', obj.contentType);
-      res.setHeader('Content-Length', obj.size);
-      // No `Content-Disposition: attachment` — let the browser render
-      // images inline. PDFs render inline too in most browsers.
-      obj.stream.pipe(res);
+      obj = await this.storage.get(flatKey);
     } catch (err) {
       if (err instanceof StorageNotFoundError) {
-        throw new NotFoundException(`File not found: ${flatKey}`);
+        throw new NotFoundException('File not found');
       }
       throw err;
     }
+    // KYC files must not linger in a shared desk PC's cache, and nothing
+    // served here may run as a page if opened directly.
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+    // StreamableFile owns the piping: a read error mid-stream is logged
+    // and ends the response instead of crashing the process (R-01).
+    const file = new StreamableFile(obj.stream, {
+      type: obj.contentType,
+      length: obj.size,
+    });
+    file.setErrorHandler((err, response) => {
+      this.log.error(`Reading stored file failed: ${err.message}`);
+      if (response.destroyed) return;
+      if (response.headersSent) {
+        response.end();
+        return;
+      }
+      response.statusCode = HttpStatus.NOT_FOUND;
+      response.end();
+    });
+    return file;
   }
 }

@@ -1,4 +1,4 @@
-import { IsOptional, IsString, MaxLength } from 'class-validator';
+import { IsEmail, IsOptional, IsString, MaxLength } from 'class-validator';
 
 /**
  * Payload for POST /admin/users/:userId/disable. `reason` is optional
@@ -7,4 +7,9 @@ import { IsOptional, IsString, MaxLength } from 'class-validator';
  */
 export class DisableUserDto {
   @IsOptional() @IsString() @MaxLength(500) reason?: string;
+}
+
+/** PATCH /admin/users/:userId/contact-email (FLOW-09). */
+export class UpdateContactEmailDto {
+  @IsEmail() @MaxLength(254) contactEmail!: string;
 }

@@ -13,9 +13,12 @@ import {
   ApiOperation,
   ApiBearerAuth,
   ApiQuery,
-  ApiBody,
 } from '@nestjs/swagger';
 import { StorageFeesService } from './storage-fees.service';
+import {
+  CreateStorageFeePolicyDto,
+  UpdateStorageFeePolicyDto,
+} from './dto/storage-fee.dto';
 import { JwtAuthGuard } from '../auth/jwt.guard';
 import { RolesGuard } from '../auth/roles.guard';
 import { Roles } from '../auth/roles.decorator';
@@ -23,7 +26,7 @@ import { CurrentUser } from '../common/decorators/user.decorator';
 
 @ApiTags('Admin Storage Fees (Settings)')
 @ApiBearerAuth()
-@Roles('TENANT_ADMIN', 'GLOBAL_ADMIN')
+@Roles('TENANT_ADMIN')
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('admin/storage-fees')
 export class StorageFeesController {
@@ -49,40 +52,10 @@ export class StorageFeesController {
 
   @Post()
   @ApiOperation({ summary: 'Create a storage fee policy' })
-  @ApiBody({
-    schema: {
-      type: 'object',
-      required: [
-        'feeType',
-        'rate',
-        'billingFrequency',
-        'gracePeriodDays',
-        'latePenaltyPct',
-      ],
-      properties: {
-        feeType: {
-          type: 'string',
-          enum: [
-            'PER_MT_PER_MONTH',
-            'PER_BAG_PER_WEEK',
-            'PER_MT_PER_DAY',
-            'FLAT_RATE',
-          ],
-        },
-        warehouseId: { type: 'string', nullable: true },
-        commodityId: { type: 'string', nullable: true },
-        rate: { type: 'number', example: 500 },
-        billingFrequency: {
-          type: 'string',
-          enum: ['DAILY', 'WEEKLY', 'MONTHLY', 'QUARTERLY', 'ANNUALLY'],
-        },
-        gracePeriodDays: { type: 'integer', example: 7 },
-        latePenaltyPct: { type: 'number', example: 5 },
-        currency: { type: 'string', default: 'NGN' },
-      },
-    },
-  })
-  createPolicy(@CurrentUser('tenantId') tenantId: string, @Body() body: any) {
+  createPolicy(
+    @CurrentUser('tenantId') tenantId: string,
+    @Body() body: CreateStorageFeePolicyDto,
+  ) {
     return this.storageFeesService.createPolicy(tenantId, body);
   }
 
@@ -91,7 +64,7 @@ export class StorageFeesController {
   updatePolicy(
     @CurrentUser('tenantId') tenantId: string,
     @Param('id') id: string,
-    @Body() body: any,
+    @Body() body: UpdateStorageFeePolicyDto,
   ) {
     return this.storageFeesService.updatePolicy(tenantId, id, body);
   }

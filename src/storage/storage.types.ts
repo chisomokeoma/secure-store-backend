@@ -59,6 +59,25 @@ export class StorageNotFoundError extends Error {
   }
 }
 
+const KEY_MONTH = /^\d{4}-\d{2}$/;
+const KEY_FILE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(\.[a-z0-9]{1,6})?$/;
+
+/**
+ * Whether `key` has the shape StorageService gives a stored file:
+ * `<prefix>/<tenantId>/[<subjectUserId>/]<yyyy-mm>/<uuid>[.ext]`. A folder
+ * or a guessed name is refused before it reaches the provider.
+ */
+export function isStoredFileKey(key: string): boolean {
+  const segments = key.split('/');
+  if (segments.length !== 4 && segments.length !== 5) return false;
+  if (segments.some((s) => !s)) return false;
+  return (
+    KEY_MONTH.test(segments[segments.length - 2]) &&
+    KEY_FILE.test(segments[segments.length - 1])
+  );
+}
+
 /**
  * Classification of what's being uploaded. Drives per-kind mime / size
  * validation and shapes the object key so files cluster sensibly on disk

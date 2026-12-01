@@ -1,4 +1,10 @@
-import { IsString, IsNumber, IsOptional, IsPositive } from 'class-validator';
+import {
+  IsString,
+  IsNumber,
+  IsOptional,
+  IsPositive,
+  MaxLength,
+} from 'class-validator';
 
 export class CalculateLoanDto {
   @IsString()
@@ -88,4 +94,9 @@ export class EditLoanDto {
 
   // Free-text audit reason — recorded on the ActivityLog row.
   @IsOptional() @IsString() editReason?: string;
+}
+
+/** POST /loans/:id/reject: the reason is logged and told to the client. */
+export class RejectLoanDto {
+  @IsOptional() @IsString() @MaxLength(500) reason?: string;
 }

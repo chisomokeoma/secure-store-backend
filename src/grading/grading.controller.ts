@@ -12,10 +12,17 @@ import {
   ApiTags,
   ApiOperation,
   ApiBearerAuth,
-  ApiBody,
   ApiParam,
 } from '@nestjs/swagger';
 import { GradingService } from './grading.service';
+import {
+  ApplyToWarehousesDto,
+  CreateCommodityDto,
+  CreateGradingParameterDto,
+  ScorePreviewDto,
+  UpdateCommodityDto,
+  UpdateGradingParameterDto,
+} from './dto/grading.dto';
 import { JwtAuthGuard } from '../auth/jwt.guard';
 import { RolesGuard } from '../auth/roles.guard';
 import { Roles } from '../auth/roles.decorator';
@@ -23,7 +30,7 @@ import { CurrentUser } from '../common/decorators/user.decorator';
 
 @ApiTags('Admin Grading (Settings)')
 @ApiBearerAuth()
-@Roles('TENANT_ADMIN', 'GLOBAL_ADMIN')
+@Roles('TENANT_ADMIN')
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('admin/grading')
 export class GradingController {
@@ -39,41 +46,23 @@ export class GradingController {
 
   @Post('commodities')
   @ApiOperation({ summary: 'Create a commodity' })
-  @ApiBody({
-    schema: {
-      type: 'object',
-      required: ['name', 'unitOfMeasure'],
-      properties: {
-        name: { type: 'string', example: 'Maize' },
-        code: { type: 'string', example: 'MAIZE-001' },
-        unitOfMeasure: {
-          type: 'string',
-          enum: ['METRIC_TON', 'KILOGRAM', 'BAG', 'LITRE', 'UNIT', 'METER'],
-        },
-        gradingLogic: {
-          type: 'string',
-          enum: ['PERCENTAGE', 'SCORE', 'PASS_FAIL'],
-        },
-        numberOfGrades: { type: 'integer', example: 3 },
-        standardBagWeightKg: { type: 'number', example: 50 },
-        description: { type: 'string' },
-      },
-    },
-  })
   createCommodity(
     @CurrentUser('tenantId') tenantId: string,
-    @Body() body: any,
+    @Body() body: CreateCommodityDto,
   ) {
     return this.gradingService.createCommodity(tenantId, body);
   }
 
   @Patch('commodities/:id')
-  @ApiOperation({ summary: 'Update a commodity' })
+  @ApiOperation({
+    summary:
+      'Update a commodity. The unit is locked once receipts exist; the number of grades is locked while parameters exist.',
+  })
   @ApiParam({ name: 'id' })
   updateCommodity(
     @CurrentUser('tenantId') tenantId: string,
     @Param('id') id: string,
-    @Body() body: any,
+    @Body() body: UpdateCommodityDto,
   ) {
     return this.gradingService.updateCommodity(tenantId, id, body);
   }
@@ -93,25 +82,10 @@ export class GradingController {
   @Post('commodities/:id/parameters')
   @ApiOperation({ summary: 'Add a grading parameter to a commodity' })
   @ApiParam({ name: 'id' })
-  @ApiBody({
-    schema: {
-      type: 'object',
-      required: ['name', 'unit', 'isDefective', 'thresholds'],
-      properties: {
-        name: { type: 'string', example: 'Foreign Matter' },
-        unit: { type: 'string', example: '%' },
-        isDefective: { type: 'boolean' },
-        thresholds: {
-          type: 'object',
-          example: { 'Grade 1': 0.5, 'Grade 2': 1.0, 'Grade 3': 1.5 },
-        },
-      },
-    },
-  })
   addParameter(
     @CurrentUser('tenantId') tenantId: string,
     @Param('id') id: string,
-    @Body() body: any,
+    @Body() body: CreateGradingParameterDto,
   ) {
     return this.gradingService.addParameter(tenantId, id, body);
   }
@@ -122,7 +96,7 @@ export class GradingController {
   updateParameter(
     @CurrentUser('tenantId') tenantId: string,
     @Param('id') id: string,
-    @Body() body: any,
+    @Body() body: UpdateGradingParameterDto,
   ) {
     return this.gradingService.updateParameter(tenantId, id, body);
   }
@@ -141,29 +115,14 @@ export class GradingController {
 
   @Post('apply-to-warehouses')
   @ApiOperation({ summary: 'Bulk-link a commodity to warehouses' })
-  @ApiBody({
-    schema: {
-      type: 'object',
-      required: ['commodityId'],
-      properties: {
-        commodityId: { type: 'string' },
-        warehouseIds: {
-          type: 'array',
-          items: { type: 'string' },
-          description: 'Omit to apply to ALL warehouses',
-        },
-      },
-    },
-  })
   applyToWarehouses(
     @CurrentUser('tenantId') tenantId: string,
-    @Body('commodityId') commodityId: string,
-    @Body('warehouseIds') warehouseIds?: string[],
+    @Body() body: ApplyToWarehousesDto,
   ) {
     return this.gradingService.applyToWarehouses(
       tenantId,
-      commodityId,
-      warehouseIds,
+      body.commodityId,
+      body.warehouseIds,
     );
   }
 
@@ -173,32 +132,14 @@ export class GradingController {
     description:
       'Runs the grading scorer algorithm and returns the computed grade.',
   })
-  @ApiBody({
-    schema: {
-      type: 'object',
-      required: ['commodityId', 'measurements'],
-      properties: {
-        commodityId: { type: 'string' },
-        measurements: {
-          type: 'object',
-          example: {
-            'Foreign Matter': 0.3,
-            Moisture: 12.5,
-            'Broken Kernels': 1.5,
-          },
-        },
-      },
-    },
-  })
   scorePreview(
     @CurrentUser('tenantId') tenantId: string,
-    @Body('commodityId') commodityId: string,
-    @Body('measurements') measurements: Record<string, number>,
+    @Body() body: ScorePreviewDto,
   ) {
     return this.gradingService.scorePreview(
       tenantId,
-      commodityId,
-      measurements,
+      body.commodityId,
+      body.measurements,
     );
   }
 }

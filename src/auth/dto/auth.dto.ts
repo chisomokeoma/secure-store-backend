@@ -1,6 +1,20 @@
-import { IsEmail, IsNotEmpty, IsString, MinLength } from 'class-validator';
+import { Transform } from 'class-transformer';
+import {
+  IsEmail,
+  IsNotEmpty,
+  IsOptional,
+  IsString,
+  MinLength,
+} from 'class-validator';
+
+/** AUTH-02: sign-in emails are matched trimmed and lower-case. */
+const NormalizeEmail = () =>
+  Transform(({ value }) =>
+    typeof value === 'string' ? value.trim().toLowerCase() : value,
+  );
 
 export class LoginDto {
+  @NormalizeEmail()
   @IsEmail()
   email!: string;
 
@@ -10,6 +24,7 @@ export class LoginDto {
 }
 
 export class ForgotPasswordDto {
+  @NormalizeEmail()
   @IsEmail()
   email!: string;
 }
@@ -19,8 +34,10 @@ export class ResetPasswordDto {
   @IsNotEmpty()
   token!: string;
 
+  // Strength is checked by the service (common/password-policy.ts), which
+  // answers PASSWORD_TOO_WEAK.
   @IsString()
-  @MinLength(6)
+  @IsNotEmpty()
   newPassword!: string;
 }
 
@@ -46,6 +63,7 @@ export class BaseResponseDto {
 // ── Warehouse shared-credential auth ───────────────────────────────────────
 
 export class WarehouseLoginDto {
+  @NormalizeEmail()
   @IsEmail()
   email!: string;
 
@@ -72,4 +90,12 @@ export class WarehouseSelectManagerDto {
   @IsString()
   @IsNotEmpty()
   managerId!: string;
+
+  /**
+   * The chosen manager's own PIN, the one they set in Settings (AZ-05).
+   * Missing or malformed PINs get a coded error from the service.
+   */
+  @IsOptional()
+  @IsString()
+  pin?: string;
 }

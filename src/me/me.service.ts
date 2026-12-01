@@ -2,14 +2,32 @@ import {
   Injectable,
   NotFoundException,
   BadRequestException,
-  UnauthorizedException,
+  ForbiddenException,
 } from '@nestjs/common';
 import { TxnType, WithdrawalStatus } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { SessionsService } from '../sessions/sessions.service';
+import { assertStrongPassword } from '../common/password-policy';
+import { rangeEnd, rangeStart } from '../common/business-day';
+import { toNum } from '../common/decimal';
+import { WAREHOUSE_PUBLIC_SELECT } from '../common/projections';
 import { InventoryQueryService } from '../inventory/inventory-query.service';
 import { SecurityService } from '../security/security.service';
-import { statusesForGroup } from '../inventory/inventory.types';
+import {
+  statusesForGroup,
+  DEPOSIT_ROOT,
+  PLEDGED_STATUSES,
+} from '../inventory/inventory.types';
 import * as bcrypt from 'bcrypt';
+import { toCsv } from '../common/csv';
+
+/** Filters of the client's transaction list and its export. */
+interface TransactionFilters {
+  type?: string;
+  from?: string;
+  to?: string;
+  search?: string;
+}
 
 @Injectable()
 export class MeService {
@@ -17,6 +35,7 @@ export class MeService {
     private prisma: PrismaService,
     private query: InventoryQueryService,
     private security: SecurityService,
+    private sessions: SessionsService,
   ) {}
 
   // ── transactions (client-scoped: own deposits/withdrawals/loans/trades) ──
@@ -37,36 +56,57 @@ export class MeService {
           }
         : {};
 
-    const [deposits, withdrawals, loans, trades] = await Promise.all([
-      this.prisma.receipt.findMany({
-        where: {
-          tenantId,
-          clientId: userId,
-          parentReceiptId: null,
-          ...dateFilter,
-        },
-        include: { commodity: { select: { name: true, unitOfMeasure: true } } },
-      }),
-      this.prisma.withdrawal.findMany({
-        where: { tenantId, clientId: userId, ...dateFilter },
-        include: { receipt: { include: { commodity: true } } },
-      }),
-      this.prisma.loan.findMany({
-        where: { tenantId, clientId: userId, ...dateFilter },
-        include: {
-          receipt: { include: { commodity: true } },
-          financier: { select: { name: true } },
-        },
-      }),
-      this.prisma.trade.findMany({
-        where: {
-          tenantId,
-          OR: [{ sellerId: userId }, { buyerId: userId }],
-          ...dateFilter,
-        },
-        include: { receipt: { include: { commodity: true } } },
-      }),
-    ]);
+    // API-06: rows name their warehouse and commodity.
+    const whName = { select: { name: true } } as const;
+    const lot = { include: { commodity: true, warehouse: whName } } as const;
+
+    const [deposits, withdrawals, loans, trades, pledges, releases] =
+      await Promise.all([
+        this.prisma.receipt.findMany({
+          where: {
+            tenantId,
+            clientId: userId,
+            ...DEPOSIT_ROOT,
+            ...dateFilter,
+          },
+          include: { commodity: true, warehouse: whName },
+        }),
+        this.prisma.withdrawal.findMany({
+          where: { tenantId, clientId: userId, ...dateFilter },
+          include: { receipt: lot },
+        }),
+        this.prisma.loan.findMany({
+          where: { tenantId, clientId: userId, ...dateFilter },
+          include: {
+            receipt: lot,
+            financier: { select: { name: true } },
+          },
+        }),
+        this.prisma.trade.findMany({
+          where: {
+            tenantId,
+            OR: [{ sellerId: userId }, { buyerId: userId }],
+            ...dateFilter,
+          },
+          include: { receipt: lot },
+        }),
+        // Pledges and release requests are transactions too (FLOW-05).
+        this.prisma.pledge.findMany({
+          where: { tenantId, clientId: userId, ...dateFilter },
+          include: {
+            receipt: lot,
+            warehouse: whName,
+            financierOrg: { select: { name: true } },
+          },
+        }),
+        this.prisma.releaseRequest.findMany({
+          where: { tenantId, clientId: userId, ...dateFilter },
+          include: {
+            financierOrg: { select: { name: true } },
+            lines: { include: { receipt: lot } },
+          },
+        }),
+      ]);
 
     return [
       ...deposits.map((r) => ({
@@ -75,11 +115,13 @@ export class MeService {
         reference: r.receiptNumber,
         status: r.status,
         commodity: r.commodity.name,
+        commodityId: r.commodityId,
         unit: r.commodity.unitOfMeasure,
         quantity: Number(r.quantity),
         receiptId: r.id,
         receiptNumber: r.receiptNumber,
         warehouseId: r.warehouseId,
+        warehouseName: r.warehouse.name,
         date: r.createdAt,
       })),
       ...withdrawals.map((w) => ({
@@ -88,11 +130,13 @@ export class MeService {
         reference: w.reference,
         status: w.status,
         commodity: w.receipt.commodity.name,
+        commodityId: w.receipt.commodityId,
         unit: w.receipt.commodity.unitOfMeasure,
-        quantity: w.quantity,
+        quantity: Number(w.quantity),
         receiptId: w.receiptId,
         receiptNumber: w.receipt.receiptNumber,
         warehouseId: w.receipt.warehouseId,
+        warehouseName: w.receipt.warehouse.name,
         date: w.createdAt,
       })),
       ...loans.map((l) => ({
@@ -101,11 +145,13 @@ export class MeService {
         reference: l.reference,
         status: l.status,
         commodity: l.receipt.commodity.name,
+        commodityId: l.receipt.commodityId,
         unit: l.receipt.commodity.unitOfMeasure,
         quantity: Number(l.receipt.quantity),
         receiptId: l.receiptId,
         receiptNumber: l.receipt.receiptNumber,
         warehouseId: l.receipt.warehouseId,
+        warehouseName: l.receipt.warehouse.name,
         counterparty: l.financier.name,
         date: l.createdAt,
       })),
@@ -115,46 +161,61 @@ export class MeService {
         reference: t.reference,
         status: t.status,
         commodity: t.receipt.commodity.name,
+        commodityId: t.receipt.commodityId,
         unit: t.receipt.commodity.unitOfMeasure,
-        quantity: t.quantity,
+        quantity: Number(t.quantity),
         receiptId: t.receiptId,
         receiptNumber: t.receipt.receiptNumber,
         warehouseId: t.receipt.warehouseId,
+        warehouseName: t.receipt.warehouse.name,
         counterparty: t.sellerId === userId ? 'SELL' : 'BUY',
         date: t.createdAt,
       })),
+      ...pledges.map((pl) => ({
+        id: pl.id,
+        type: 'PLEDGE' as const,
+        // Pledges have no reference of their own; the receipt names them.
+        reference: pl.receipt.receiptNumber,
+        status: pl.status,
+        commodity: pl.receipt.commodity.name,
+        commodityId: pl.receipt.commodityId,
+        unit: pl.unit,
+        quantity: Number(pl.quantity),
+        receiptId: pl.receiptId,
+        receiptNumber: pl.receipt.receiptNumber,
+        warehouseId: pl.warehouseId,
+        warehouseName: pl.warehouse.name,
+        counterparty: pl.financierOrg.name,
+        date: pl.createdAt,
+      })),
+      ...releases.map((rr) => {
+        const first = rr.lines[0]?.receipt;
+        return {
+          id: rr.id,
+          type: 'RELEASE' as const,
+          reference: first?.receiptNumber ?? rr.id,
+          status: rr.status,
+          commodity: first?.commodity.name ?? '',
+          commodityId: first?.commodityId ?? null,
+          unit: first?.commodity.unitOfMeasure ?? '',
+          quantity: rr.lines.reduce((n, l) => n + Number(l.quantity), 0),
+          receiptId: first?.id ?? null,
+          receiptNumber: first?.receiptNumber ?? null,
+          warehouseId: first?.warehouseId ?? null,
+          warehouseName: first?.warehouse.name ?? null,
+          counterparty: rr.financierOrg.name,
+          date: rr.createdAt,
+        };
+      }),
     ].sort((a, b) => b.date.getTime() - a.date.getTime());
   }
 
   async listTransactions(
     tenantId: string,
     userId: string,
-    opts: {
-      type?: string;
-      from?: string;
-      to?: string;
-      search?: string;
-      page?: string;
-      limit?: string;
-    },
+    opts: TransactionFilters & { page?: string; limit?: string },
   ) {
-    let items = await this.collectMyTransactions(tenantId, userId, {
-      fromDate: opts.from ? new Date(opts.from) : undefined,
-      toDate: opts.to ? new Date(opts.to) : undefined,
-    });
-
-    const want = (opts.type ?? '').toUpperCase();
-    const norm = want === 'PLEDGE' ? 'LOAN' : want;
-    if (norm) items = items.filter((i) => i.type === norm);
-    if (opts.search) {
-      const q = opts.search.toLowerCase();
-      items = items.filter(
-        (i) =>
-          i.reference.toLowerCase().includes(q) ||
-          i.commodity.toLowerCase().includes(q),
-      );
-    }
-
+    const items = await this.filteredTransactions(tenantId, userId, opts);
     const page = Math.max(1, parseInt(opts.page || '1', 10));
     const limit = Math.min(200, Math.max(1, parseInt(opts.limit || '20', 10)));
     const total = items.length;
@@ -164,13 +225,118 @@ export class MeService {
     };
   }
 
+  /** The caller's transactions matching the list's filters, newest first. */
+  private async filteredTransactions(
+    tenantId: string,
+    userId: string,
+    opts: TransactionFilters,
+  ) {
+    let items = await this.collectMyTransactions(tenantId, userId, {
+      // Plain dates are whole Lagos days, both ends included (R-10).
+      fromDate: opts.from ? rangeStart(opts.from) : undefined,
+      toDate: opts.to ? rangeEnd(opts.to) : undefined,
+    });
+
+    // PLEDGE now means pledges to banks; legacy loans are LOAN (FLOW-05).
+    const want = (opts.type ?? '').toUpperCase();
+    if (want) items = items.filter((i) => i.type === want);
+    if (opts.search) {
+      const q = opts.search.toLowerCase();
+      items = items.filter(
+        (i) =>
+          i.reference.toLowerCase().includes(q) ||
+          i.commodity.toLowerCase().includes(q),
+      );
+    }
+    return items;
+  }
+
+  /**
+   * The client's transactions as a CSV file (FLOW-10): every row the list
+   * would show for these filters, not one page.
+   */
+  async exportTransactions(
+    tenantId: string,
+    userId: string,
+    opts: TransactionFilters,
+  ) {
+    const data = await this.filteredTransactions(tenantId, userId, opts);
+    return toCsv(
+      [
+        { header: 'Date', value: (r) => r.date },
+        { header: 'Type', value: (r) => r.type },
+        { header: 'Reference', value: (r) => r.reference },
+        { header: 'Status', value: (r) => r.status },
+        { header: 'Commodity', value: (r) => r.commodity },
+        { header: 'Quantity', value: (r) => r.quantity },
+        { header: 'Unit', value: (r) => r.unit },
+        { header: 'Warehouse', value: (r) => r.warehouseName },
+        { header: 'Receipt', value: (r) => r.receiptNumber },
+        { header: 'Counterparty', value: (r) => r.counterparty ?? '' },
+      ],
+      data,
+    );
+  }
+
   async getTransactionDetail(
     tenantId: string,
     userId: string,
     type: string,
     id: string,
   ) {
-    const t = type.toUpperCase() === 'PLEDGE' ? 'LOAN' : type.toUpperCase();
+    const t = type.toUpperCase();
+
+    if (t === 'PLEDGE') {
+      const pl = await this.prisma.pledge.findFirst({
+        where: { id, tenantId, clientId: userId },
+        include: {
+          receipt: {
+            include: {
+              commodity: true,
+              warehouse: { select: WAREHOUSE_PUBLIC_SELECT },
+            },
+          },
+          financierOrg: { select: { id: true, name: true, logoUrl: true } },
+        },
+      });
+      if (!pl) throw new NotFoundException('Transaction not found');
+      return {
+        type: 'PLEDGE',
+        record: pl,
+        receiptLineage: await this.query
+          .getReceiptDetail(tenantId, pl.heldReceiptId ?? pl.receiptId)
+          .catch(() => null),
+        ledgerTrail: await this.query
+          .getTransactionDetail(tenantId, TxnType.PLEDGE, pl.id, {
+            ownerId: userId,
+          })
+          .catch(() => null),
+      };
+    }
+
+    if (t === 'RELEASE') {
+      const rr = await this.prisma.releaseRequest.findFirst({
+        where: { id, tenantId, clientId: userId },
+        include: {
+          financierOrg: { select: { id: true, name: true, logoUrl: true } },
+          lines: {
+            include: {
+              receipt: { include: { commodity: true } },
+              lien: {
+                select: { id: true, status: true, remainingQuantity: true },
+              },
+            },
+          },
+        },
+      });
+      if (!rr) throw new NotFoundException('Transaction not found');
+      return {
+        type: 'RELEASE',
+        record: rr,
+        receiptLineage: null,
+        ledgerTrail: null,
+      };
+    }
 
     if (t === 'DEPOSIT') {
       const r = await this.prisma.receipt.findFirst({
@@ -188,13 +354,27 @@ export class MeService {
       const w = await this.prisma.withdrawal.findFirst({
         where: { id, tenantId, clientId: userId },
         include: {
-          receipt: { include: { commodity: true, warehouse: true } },
+          receipt: {
+            include: {
+              commodity: true,
+              warehouse: { select: WAREHOUSE_PUBLIC_SELECT },
+            },
+          },
         },
       });
       if (!w) throw new NotFoundException('Transaction not found');
       return {
         type: 'WITHDRAWAL',
-        record: w,
+        // Amounts as numbers, as before (DATA-01).
+        record: {
+          ...w,
+          quantity: toNum(w.quantity),
+          storageFee: toNum(w.storageFee),
+          handlingFee: toNum(w.handlingFee),
+          totalFee: toNum(w.totalFee),
+          paidAmount: toNum(w.paidAmount),
+          lateFee: toNum(w.lateFee),
+        },
         receiptLineage: await this.query
           .getReceiptDetail(tenantId, w.receiptId)
           .catch(() => null),
@@ -208,14 +388,25 @@ export class MeService {
       const l = await this.prisma.loan.findFirst({
         where: { id, tenantId, clientId: userId },
         include: {
-          receipt: { include: { commodity: true, warehouse: true } },
+          receipt: {
+            include: {
+              commodity: true,
+              warehouse: { select: WAREHOUSE_PUBLIC_SELECT },
+            },
+          },
           financier: { select: { id: true, name: true } },
         },
       });
       if (!l) throw new NotFoundException('Transaction not found');
       return {
         type: 'LOAN',
-        record: l,
+        record: {
+          ...l,
+          amount: toNum(l.amount),
+          interestRate: toNum(l.interestRate),
+          totalInterest: toNum(l.totalInterest),
+          monthlyPayment: toNum(l.monthlyPayment),
+        },
         receiptLineage: await this.query
           .getReceiptDetail(tenantId, l.receiptId)
           .catch(() => null),
@@ -233,20 +424,51 @@ export class MeService {
           OR: [{ sellerId: userId }, { buyerId: userId }],
         },
         include: {
-          receipt: { include: { commodity: true, warehouse: true } },
+          receipt: {
+            include: {
+              commodity: true,
+              warehouse: { select: WAREHOUSE_PUBLIC_SELECT },
+            },
+          },
           seller: { select: { id: true, firstName: true, lastName: true } },
           buyer: { select: { id: true, firstName: true, lastName: true } },
         },
       });
       if (!tr) throw new NotFoundException('Transaction not found');
+      // Each party sees their own side only (EXP-06): the seller the lot
+      // they sold, the buyer the receipt the trade created for them.
+      const ownReceiptId =
+        tr.sellerId === userId
+          ? tr.receiptId
+          : (
+              await this.prisma.receipt.findFirst({
+                where: {
+                  tenantId,
+                  clientId: userId,
+                  parentReceiptId: null,
+                  sourceTxnType: TxnType.TRADE,
+                  sourceTxnId: tr.id,
+                },
+                select: { id: true },
+              })
+            )?.id;
       return {
         type: 'TRADE',
-        record: tr,
-        receiptLineage: await this.query
-          .getReceiptDetail(tenantId, tr.receiptId)
-          .catch(() => null),
+        record: {
+          ...tr,
+          quantity: toNum(tr.quantity),
+          pricePerUnit: toNum(tr.pricePerUnit),
+          totalPrice: toNum(tr.totalPrice),
+        },
+        receiptLineage: ownReceiptId
+          ? await this.query
+              .getReceiptDetail(tenantId, ownReceiptId)
+              .catch(() => null)
+          : null,
         ledgerTrail: await this.query
-          .getTransactionDetail(tenantId, TxnType.TRADE, tr.id)
+          .getTransactionDetail(tenantId, TxnType.TRADE, tr.id, {
+            ownerId: userId,
+          })
           .catch(() => null),
       };
     }
@@ -257,10 +479,10 @@ export class MeService {
   // ── transaction-report stats (client-scoped) ─────────────────────────────
 
   async getTransactionStats(tenantId: string, userId: string) {
-    const [deposits, withdrawals, loans, trades, dispatches] =
+    const [deposits, withdrawals, loans, trades, dispatches, pledges] =
       await Promise.all([
         this.prisma.receipt.count({
-          where: { tenantId, clientId: userId, parentReceiptId: null },
+          where: { tenantId, clientId: userId, ...DEPOSIT_ROOT },
         }),
         this.prisma.withdrawal.count({
           where: { tenantId, clientId: userId },
@@ -279,12 +501,15 @@ export class MeService {
             status: WithdrawalStatus.COMPLETED,
           },
         }),
+        this.prisma.pledge.count({ where: { tenantId, clientId: userId } }),
       ]);
     return {
-      totalTransactions: deposits + withdrawals + loans + trades,
+      totalTransactions: deposits + withdrawals + loans + trades + pledges,
       withdrawals,
       deposits,
-      pledges: loans,
+      // Pledges to banks (FLOW-05); `loans` are the legacy /loans records.
+      pledges,
+      loans,
       dispatches,
     };
   }
@@ -402,7 +627,7 @@ export class MeService {
         select: { id: true, name: true, unitOfMeasure: true },
       }),
       this.prisma.receipt.findMany({
-        where: { tenantId, clientId: userId, parentReceiptId: null },
+        where: { tenantId, clientId: userId, ...DEPOSIT_ROOT },
         include: { commodity: { select: { name: true } } },
         orderBy: { createdAt: 'desc' },
         take: 8,
@@ -457,19 +682,24 @@ export class MeService {
           createdAt: { gte: twoMo },
         },
       }),
+      // Pledged: pledges awaiting a bank, liens, and legacy loans (FLOW-05).
       this.prisma.receipt.count({
-        where: { tenantId, clientId: userId, status: 'HELD_LOAN' },
+        where: {
+          tenantId,
+          clientId: userId,
+          status: { in: [...PLEDGED_STATUSES, 'HELD_LOAN'] },
+        },
       }),
       this.prisma.receipt.count({
         where: {
           tenantId,
           clientId: userId,
-          status: 'HELD_LOAN',
+          status: { in: [...PLEDGED_STATUSES, 'HELD_LOAN'] },
           createdAt: { gte: twoMo },
         },
       }),
       this.prisma.receipt.count({
-        where: { tenantId, clientId: userId, parentReceiptId: null },
+        where: { tenantId, clientId: userId, ...DEPOSIT_ROOT },
       }),
       this.prisma.withdrawal.count({
         where: { tenantId, clientId: userId },
@@ -523,7 +753,7 @@ export class MeService {
         reference: w.reference,
         status: w.status,
         commodity: w.receipt.commodity.name,
-        quantity: w.quantity,
+        quantity: Number(w.quantity),
         receiptId: w.receiptId,
         receiptNumber: w.receipt.receiptNumber,
         date: w.createdAt,
@@ -545,7 +775,7 @@ export class MeService {
         reference: t.reference,
         status: t.status,
         commodity: t.receipt.commodity.name,
-        quantity: t.quantity,
+        quantity: Number(t.quantity),
         receiptId: t.receiptId,
         receiptNumber: t.receipt.receiptNumber,
         date: t.createdAt,
@@ -736,7 +966,7 @@ export class MeService {
         where: {
           tenantId,
           clientId: userId,
-          parentReceiptId: null,
+          ...DEPOSIT_ROOT,
           createdAt: { gte: startDate },
         },
         select: { createdAt: true },
@@ -810,6 +1040,8 @@ export class MeService {
     currentPassword: string,
     newPassword: string,
     otp: string,
+    /** The session making the change: it stays signed in. */
+    keepSessionId?: string,
   ) {
     if (!currentPassword || !newPassword) {
       throw new BadRequestException(
@@ -822,12 +1054,20 @@ export class MeService {
       );
     }
 
-    const user = await this.prisma.user.findUnique({ where: { id: userId } });
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { id: true, password: true },
+    });
     if (!user) throw new NotFoundException('User not found');
 
     const isMatch = await bcrypt.compare(currentPassword, user.password);
     if (!isMatch) {
-      throw new UnauthorizedException('Current password is incorrect');
+      // 403, not 401: the FE treats any 401 outside /auth/* as an expired
+      // session and signs the user out.
+      throw new ForbiddenException({
+        code: 'PASSWORD_INCORRECT',
+        message: 'Current password is incorrect',
+      });
     }
 
     if (newPassword === currentPassword) {
@@ -836,13 +1076,7 @@ export class MeService {
       );
     }
 
-    // Minimum 8 chars, uppercase, lowercase, digit
-    const strongPassword = /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d).{8,}$/;
-    if (!strongPassword.test(newPassword)) {
-      throw new BadRequestException(
-        'New password must be at least 8 characters with at least one uppercase letter, one lowercase letter, and one digit',
-      );
-    }
+    assertStrongPassword(newPassword);
 
     // OTP check is last so we don't burn an attempt against a request that
     // would have failed for password/format reasons anyway.
@@ -853,10 +1087,23 @@ export class MeService {
     });
 
     const hashed = await bcrypt.hash(newPassword, 10);
-    await this.prisma.user.update({
-      where: { id: userId },
-      data: { password: hashed },
-    });
+    // Every other session ends: whoever knew the old password is signed
+    // out (AUTH-01).
+    await this.prisma.$transaction([
+      this.prisma.user.update({
+        where: { id: userId },
+        data: { password: hashed },
+      }),
+      this.sessions.endAllFor([userId], 'PASSWORD_CHANGED', {
+        keep: keepSessionId,
+      }),
+    ]);
+    this.security.notifyOwner(
+      userId,
+      'PASSWORD_CHANGED',
+      'Your password was changed',
+      'Every other device signed in to your account was signed out.',
+    );
 
     return { message: 'Password changed successfully' };
   }
@@ -868,8 +1115,13 @@ export class MeService {
     const user = await this.prisma.user.findUnique({ where: { id: userId } });
     if (!user) throw new NotFoundException('User not found');
 
-    const current = (user.notificationPrefs as Record<string, boolean>) ?? {};
-    const updated = { ...current, ...prefs };
+    // Copy only the flags that were sent, so an omitted flag keeps its value.
+    const updated = {
+      ...((user.notificationPrefs as Record<string, boolean>) ?? {}),
+    };
+    if (prefs.email !== undefined) updated.email = prefs.email;
+    if (prefs.sms !== undefined) updated.sms = prefs.sms;
+    if (prefs.inApp !== undefined) updated.inApp = prefs.inApp;
 
     return this.prisma.user.update({
       where: { id: userId },

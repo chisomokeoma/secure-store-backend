@@ -9,6 +9,8 @@ import {
   Query,
   UseGuards,
 } from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
+import { CODE_REQUEST } from '../common/throttling/limits';
 import {
   ApiBearerAuth,
   ApiOperation,
@@ -61,13 +63,25 @@ export class PledgesFinancierController {
   })
   @ApiQuery({ name: 'page', required: false })
   @ApiQuery({ name: 'limit', required: false })
+  @ApiQuery({
+    name: 'search',
+    required: false,
+    description:
+      'Words that must each match the client, the receipt number or the warehouse.',
+  })
   listPledges(
     @CurrentUser('id') userId: string,
     @Query('status') status?: string,
     @Query('page') page?: string,
     @Query('limit') limit?: string,
+    @Query('search') search?: string,
   ) {
-    return this.service.listFinancierPledges(userId, { status, page, limit });
+    return this.service.listFinancierPledges(userId, {
+      status,
+      page,
+      limit,
+      search,
+    });
   }
 
   @Get('pledges/:id')
@@ -110,26 +124,31 @@ export class PledgesFinancierController {
     return this.service.rejectPledge(userId, id, dto);
   }
 
+  @Throttle(CODE_REQUEST)
   @Post('otp/request')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary:
-      "Request an OTP for a financier decision. Contexts: PLEDGE_ACCEPT, RELEASE_APPROVE. Delivered via email to the financier user's contactEmail. Returns { expiresIn } in seconds.",
+      "Request an OTP for a financier decision. Contexts: PLEDGE_ACCEPT, RELEASE_APPROVE. The code works only for `resourceId`: the pledge being accepted, or the release request being approved. Delivered via email to the financier user's contactEmail. Returns { expiresIn } in seconds.",
   })
   async requestOtp(
     @CurrentUser('id') userId: string,
     @Body() dto: RequestFinancierOtpDto,
   ) {
+    // No code for a bank that can't act on it (SEC-08). A suspended bank
+    // may still approve releases (decision D-3), so it gets that code.
+    await this.service.assertFinancierCanAct(userId, {
+      allowSuspended: dto.context === 'RELEASE_APPROVE',
+    });
     // Map the FE's `context` string to the DB enum. The two values match
     // one-for-one so no lookup table needed.
     const purpose = dto.context as TransactionOtpPurpose;
-    // We don't strictly bind resourceId to the OTP — SecurityService's
-    // OTP model tracks (user, purpose) tuples. resourceId is captured
-    // in audit metadata via the ActivityLog fired downstream (Phase 6).
-    await this.security.requestTransactionOtp({
+    // The code works only for this pledge or release request (AZ-09).
+    const sent = await this.security.requestTransactionOtp({
       userId,
       purpose,
+      resourceId: dto.resourceId,
     });
-    return { expiresIn: 300 };
+    return { expiresIn: sent.expiresInSeconds };
   }
 }

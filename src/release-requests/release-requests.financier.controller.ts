@@ -53,16 +53,24 @@ export class ReleaseRequestsFinancierController {
   })
   @ApiQuery({ name: 'page', required: false })
   @ApiQuery({ name: 'limit', required: false })
+  @ApiQuery({
+    name: 'search',
+    required: false,
+    description:
+      'Words that must each match the client or a receipt number on the request.',
+  })
   listFinancierReleaseRequests(
     @CurrentUser('id') userId: string,
     @Query('status') status?: string,
     @Query('page') page?: string,
     @Query('limit') limit?: string,
+    @Query('search') search?: string,
   ) {
     return this.service.listFinancierReleaseRequests(userId, {
       status,
       page,
       limit,
+      search,
     });
   }
 

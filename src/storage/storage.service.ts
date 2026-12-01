@@ -5,6 +5,7 @@ import {
   PayloadTooLargeException,
   UnsupportedMediaTypeException,
 } from '@nestjs/common';
+import { PrismaService } from '../prisma/prisma.service';
 import * as path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import {
@@ -68,6 +69,7 @@ export interface UploadResult {
 export class StorageService {
   constructor(
     @Inject(STORAGE_PROVIDER) private readonly provider: StorageProvider,
+    private readonly prisma: PrismaService,
   ) {}
 
   async upload(input: UploadInput): Promise<UploadResult> {
@@ -185,6 +187,99 @@ export class StorageService {
           );
         }
       }
+    }
+  }
+
+  /**
+   * Validate a document URL a client sends back after uploading it: it must
+   * be one we issued, for one of the expected kinds, uploaded by someone in
+   * the caller's organisation, and the object must exist. Anything else is
+   * refused, so a stored document link can never point off-platform (the
+   * FE fetches stored links with the viewer's bearer token).
+   *
+   * Returns the object key.
+   */
+  async assertOwnedUpload(
+    url: string,
+    opts: { kinds: StorageKind[]; tenantId: string },
+  ): Promise<string> {
+    const expected = `POST /storage/upload?kind=${opts.kinds[0]}`;
+    const key = typeof url === 'string' ? this.extractKey(url.trim()) : null;
+    // Keys are <prefix>/<tenantId>/[<subjectUserId>/]<yyyy-mm>/<uuid>.<ext>.
+    const segments = key?.split('/') ?? [];
+    const prefixes = opts.kinds.map((k) => STORAGE_KIND_CONFIG[k].pathPrefix);
+    const wellFormed =
+      !!key &&
+      segments.length >= 4 &&
+      segments.every((seg) => seg !== '' && seg !== '.' && seg !== '..');
+    if (
+      !wellFormed ||
+      !prefixes.includes(segments[0]) ||
+      segments[1] !== opts.tenantId
+    ) {
+      throw new BadRequestException({
+        code: 'FILE_NOT_ACCEPTED',
+        message: `Upload the file via ${expected} and send back the URL it returns.`,
+      });
+    }
+    if (!(await this.exists(key!))) {
+      throw new BadRequestException({
+        code: 'FILE_NOT_FOUND',
+        message: `The uploaded file could not be found. Upload it again via ${expected}.`,
+      });
+    }
+    return key!;
+  }
+
+  /**
+   * For optional document-URL fields on create/update DTOs: `undefined` (not
+   * sent) passes through, `null` or "" clears the field, and anything else
+   * must pass assertOwnedUpload. On updates, pass the stored value as
+   * `current`: an edit form that sends it back unchanged is not writing a
+   * new link, so it returns `undefined` (leave as is) without re-checking —
+   * links stored before these checks existed would otherwise block every
+   * save of that record.
+   */
+  async acceptDocumentUrl(
+    url: string | null | undefined,
+    opts: {
+      kinds: StorageKind[];
+      tenantId: string;
+      /** The stored value(s) the edit form may send back. */
+      current?: string | null | ReadonlyArray<string | null>;
+    },
+  ): Promise<string | null | undefined> {
+    if (url === undefined) return undefined;
+    if (url === null || url.trim() === '') return null;
+    const stored = ([] as Array<string | null>).concat(opts.current ?? []);
+    if (stored.includes(url.trim())) return undefined;
+    await this.assertOwnedUpload(url, opts);
+    return url.trim();
+  }
+
+  /**
+   * `subjectUserId` becomes a segment of the object key, so it must be a
+   * real user in the uploader's organisation — never free text.
+   */
+  async assertSubjectUser(
+    subjectUserId: string,
+    tenantId: string,
+  ): Promise<void> {
+    const isUuid =
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+        subjectUserId,
+      );
+    const user = isUuid
+      ? await this.prisma.user.findFirst({
+          where: { id: subjectUserId, tenantId },
+          select: { id: true },
+        })
+      : null;
+    if (!user) {
+      throw new BadRequestException({
+        code: 'INVALID_SUBJECT_USER',
+        message: 'subjectUserId must be the id of a user in your organisation.',
+      });
     }
   }
 

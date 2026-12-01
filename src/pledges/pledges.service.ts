@@ -8,7 +8,10 @@ import {
 import { randomUUID } from 'node:crypto';
 import { Prisma, PledgeStatus, ReceiptStatus } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { contains, pageParams, searchWords } from '../common/pagination';
 import { InventoryLedgerService } from '../inventory/inventory-ledger.service';
+import { withSerializableTx } from '../inventory/inventory.tx';
+import { assertQuantityForUnit } from '../inventory/inventory.types';
 import { NotificationsService } from '../notifications/notifications.service';
 import { SecurityService } from '../security/security.service';
 import { CommodityPricesService } from '../commodity-prices/commodity-prices.service';
@@ -18,6 +21,8 @@ import {
   CreatePledgeDto,
   RejectPledgeDto,
 } from './dto/pledges.dto';
+import { closePendingPledge } from './pledge-transitions';
+import { assertFinancierOrgUsable } from '../financier/financier-org-status';
 
 /**
  * Core pledge lifecycle service — shared between client-facing
@@ -56,7 +61,15 @@ export class PledgesService {
    * caller isn't a financier or if their org is SUSPENDED. Returns just
    * the ids we need downstream.
    */
-  private async requireFinancierOrg(userId: string) {
+  /**
+   * The caller's bank. `allowSuspended` is for what a suspended bank may
+   * still do (decision D-3, FLOW-08): see its business and decide release
+   * requests, so clients' collateral isn't frozen by the suspension.
+   */
+  private async requireFinancierOrg(
+    userId: string,
+    opts: { allowSuspended?: boolean } = {},
+  ) {
     const user = await this.prisma.user.findUnique({
       where: { id: userId },
       select: {
@@ -72,28 +85,32 @@ export class PledgesService {
         'This account is not associated with a FinancierOrg',
       );
     }
-    if (user.financierOrg.status === 'SUSPENDED') {
-      throw new ForbiddenException({
-        code: 'FINANCIER_ORG_SUSPENDED',
-        message:
-          'Your organisation is currently suspended. Please contact the tenant administrator.',
-      });
-    }
+    assertFinancierOrgUsable(user.financierOrg, opts);
     return { financierOrg: user.financierOrg, tenantId: user.tenantId };
+  }
+
+  /** For bank actions handled outside this service, such as the OTP request. */
+  async assertFinancierCanAct(
+    userId: string,
+    opts: { allowSuspended?: boolean } = {},
+  ): Promise<void> {
+    await this.requireFinancierOrg(userId, opts);
   }
 
   // ═══════════════════════════════════════════════════════════════════════
   // ENCUMBRANCE — the FE's single most important query
   // ═══════════════════════════════════════════════════════════════════════
   //
-  // Given a root receipt, decompose the total quantity into:
-  //   available       — sum of ACTIVE children (or the leaf itself if unsplit)
-  //   pledgePending   — sum of HELD_PLEDGE_PENDING children
-  //   liened          — sum of HELD_LIEN children
+  // Given any receipt of a lot (the tree's root or one of its leaves),
+  // decompose the caller's goods in the lot into:
+  //   available       — sum of ACTIVE leaves
+  //   pledgePending   — sum of HELD_PLEDGE_PENDING leaves
+  //   liened          — sum of HELD_LIEN leaves
   //   releasePending  — subset of liened currently covered by PENDING
   //                     ReleaseRequestLines (informational only)
   //
-  // Invariant: available + pledgePending + liened == totalQuantity.
+  // totalQuantity is the lot as deposited (the root); goods since withdrawn
+  // or held for a withdrawal, trade or loan are in none of the buckets.
   // releasePending is NOT additive — it's a subset of liened.
   //
   // We compute from the receipt tree + pending PLEDGE/RELEASE_REQUEST rows
@@ -102,29 +119,34 @@ export class PledgesService {
   // read-committed isolation.
 
   async getReceiptEncumbrance(callerUserId: string, receiptId: string) {
-    const root = await this.prisma.receipt.findUnique({
+    // Any receipt of the lot will do: the FE opens leaves, since /receipts
+    // hides SPLIT nodes, so resolve to the tree's root (FLOW-04).
+    const node = await this.prisma.receipt.findUnique({
       where: { id: receiptId },
+      select: { clientId: true, rootReceiptId: true },
+    });
+    if (!node || node.clientId !== callerUserId) {
+      throw new NotFoundException('Receipt not found');
+    }
+    const root = await this.prisma.receipt.findUniqueOrThrow({
+      where: { id: node.rootReceiptId },
       select: {
         id: true,
         tenantId: true,
-        clientId: true,
         quantity: true,
-        commodityId: true,
-        receiptNumber: true,
-        commodity: { select: { unitOfMeasure: true, name: true } },
+        commodity: { select: { unitOfMeasure: true } },
       },
     });
-    if (!root || root.clientId !== callerUserId) {
-      throw new NotFoundException('Receipt not found');
-    }
 
-    // All leaves in this receipt's tree (children whose rootReceiptId
-    // points here). We include the root itself when it hasn't been split
-    // (status = ACTIVE / HELD_* on the root itself).
+    // The caller's live leaves in this tree: the root itself when it hasn't
+    // been split, else its ACTIVE and HELD_* descendants. Only the caller's:
+    // goods a trade moved to someone else in place, before trades created a
+    // new receipt for the buyer, are not theirs to pledge (EXP-06).
     const leaves = await this.prisma.receipt.findMany({
       where: {
         tenantId: root.tenantId,
-        OR: [{ rootReceiptId: root.id }, { id: root.id }],
+        clientId: callerUserId,
+        rootReceiptId: root.id,
         status: {
           in: [
             'ACTIVE',
@@ -143,15 +165,17 @@ export class PledgesService {
     let available = zero;
     let pledgePending = zero;
     let liened = zero;
-    const heldLienIds = new Set<string>();
+    const pledgeLeafIds: string[] = [];
+    const lienLeafIds: string[] = [];
     for (const leaf of leaves) {
       const q = leaf.quantity;
       if (leaf.status === 'ACTIVE') available = available.add(q);
-      else if (leaf.status === 'HELD_PLEDGE_PENDING')
+      else if (leaf.status === 'HELD_PLEDGE_PENDING') {
         pledgePending = pledgePending.add(q);
-      else if (leaf.status === 'HELD_LIEN') {
+        pledgeLeafIds.push(leaf.id);
+      } else if (leaf.status === 'HELD_LIEN') {
         liened = liened.add(q);
-        heldLienIds.add(leaf.id);
+        lienLeafIds.push(leaf.id);
       }
       // Other HELD_* statuses (WITHDRAWAL / LOAN / TRADE) count as
       // "encumbered but out of this contract's scope." They subtract
@@ -159,51 +183,56 @@ export class PledgesService {
       // the pledge/lien buckets. The FE just doesn't display those.
     }
 
-    // releasePending = sum of PENDING ReleaseRequestLine quantities
-    // whose lien.receiptId is in heldLienIds. Only relevant when the
-    // receipt actually has liens.
+    // Pledges and liens by the leaves that hold their goods, so they are
+    // found from any receipt of the lot.
+    const [pendingPledges, activeLiens] = await Promise.all([
+      pledgeLeafIds.length
+        ? this.prisma.pledge.findMany({
+            where: {
+              clientId: callerUserId,
+              heldReceiptId: { in: pledgeLeafIds },
+              status: 'PENDING',
+            },
+            select: {
+              id: true,
+              quantity: true,
+              expiresAt: true,
+              financierOrg: { select: { id: true, name: true, logoUrl: true } },
+            },
+          })
+        : [],
+      lienLeafIds.length
+        ? this.prisma.lien.findMany({
+            where: {
+              clientId: callerUserId,
+              receiptId: { in: lienLeafIds },
+              status: { in: ['ACTIVE', 'PARTIALLY_RELEASED'] },
+            },
+            select: {
+              id: true,
+              quantity: true,
+              remainingQuantity: true,
+              status: true,
+              placedAt: true,
+              financierOrg: { select: { id: true, name: true, logoUrl: true } },
+            },
+          })
+        : [],
+    ]);
+
+    // releasePending = the lines of PENDING release requests against these
+    // liens. By lien, since a partial release moves a lien to a new leaf.
     let releasePending = zero;
-    if (heldLienIds.size > 0) {
+    if (activeLiens.length > 0) {
       const lines = await this.prisma.releaseRequestLine.findMany({
         where: {
-          receiptId: { in: [...heldLienIds] },
+          lienId: { in: activeLiens.map((l) => l.id) },
           releaseRequest: { status: 'PENDING' },
         },
         select: { quantity: true },
       });
       for (const l of lines) releasePending = releasePending.add(l.quantity);
     }
-
-    // Pending pledges + active liens for the response body.
-    const [pendingPledges, activeLiens] = await Promise.all([
-      this.prisma.pledge.findMany({
-        where: {
-          receiptId: root.id,
-          status: 'PENDING',
-        },
-        select: {
-          id: true,
-          quantity: true,
-          expiresAt: true,
-          financierOrg: { select: { id: true, name: true, logoUrl: true } },
-        },
-      }),
-      this.prisma.lien.findMany({
-        where: {
-          clientId: callerUserId,
-          receipt: { rootReceiptId: root.id },
-          status: { in: ['ACTIVE', 'PARTIALLY_RELEASED'] },
-        },
-        select: {
-          id: true,
-          quantity: true,
-          remainingQuantity: true,
-          status: true,
-          placedAt: true,
-          financierOrg: { select: { id: true, name: true, logoUrl: true } },
-        },
-      }),
-    ]);
 
     return {
       encumbrance: {
@@ -363,6 +392,8 @@ export class PledgesService {
         commodityId: true,
         commodity: { select: { unitOfMeasure: true, name: true } },
         status: true,
+        approvalStatus: true,
+        quantity: true,
       },
     });
     if (!receipt) {
@@ -371,16 +402,13 @@ export class PledgesService {
         message: 'Receipt not found or not owned by you',
       });
     }
-    // Root-level status must be SPLIT (children exist and one is ACTIVE)
-    // or ACTIVE (never held-out yet). Anything terminal is unpledgeable.
-    if (
-      receipt.status !== 'ACTIVE' &&
-      receipt.status !== 'SPLIT' &&
-      receipt.status !== 'PENDING_APPROVAL'
-    ) {
+    // Only a live, approved leaf holds goods that can be pledged (FLOW-04):
+    // the ledger can't hold goods out of a split node or an unapproved
+    // deposit, so refuse those here with a clear code.
+    if (receipt.status !== 'ACTIVE' || receipt.approvalStatus !== 'APPROVED') {
       throw new BadRequestException({
         code: 'RECEIPT_NOT_PLEDGEABLE',
-        message: `Receipt is in status ${receipt.status} and cannot be pledged`,
+        message: `Receipt is in status ${receipt.status} (${receipt.approvalStatus}) and cannot be pledged; pledge from an active receipt of the lot`,
       });
     }
 
@@ -391,13 +419,13 @@ export class PledgesService {
         message: 'quantity must be greater than zero',
       });
     }
+    assertQuantityForUnit(qty, receipt.commodity.unitOfMeasure);
 
-    // Recompute available for THIS receipt at this exact moment. The
-    // ledger.hold call below has its own row-lock so the definitive
-    // race check happens inside the transaction; this is just a fast
-    // client-facing 400 for obvious over-pledges.
-    const enc = await this.getReceiptEncumbrance(callerUserId, receipt.id);
-    const available = new Prisma.Decimal(enc.encumbrance.available);
+    // The pledge holds goods out of this receipt, so this receipt's own
+    // quantity is what's available. The ledger.hold call below has its own
+    // row-lock so the definitive race check happens inside the transaction;
+    // this is just a fast client-facing 400 for obvious over-pledges.
+    const available = receipt.quantity;
     if (qty.gt(available)) {
       throw new BadRequestException({
         code: 'INSUFFICIENT_AVAILABLE_VOLUME',
@@ -441,40 +469,59 @@ export class PledgesService {
     const createdAt = new Date();
     const expiresAt = new Date(createdAt.getTime() + ttlDays * 24 * 60 * 60 * 1000);
 
+    // Step-up (AZ-09): with 2FA on, the client's PIN and a LOAN code, as
+    // the FE already collects. The code is spent with the pledge, so a
+    // refused pledge leaves it usable.
+    const otp = await this.security.verifyTransactionAuth({
+      userId: callerUserId,
+      purpose: 'LOAN',
+      pin: dto.pin,
+      otp: dto.otp,
+      resourceId: receipt.id,
+    });
+
     // Reserve a Pledge row id upfront so we can use it as both the
     // ledger transaction id and the DB row id (avoids a second update).
     const pledgeId = randomUUID();
 
-    // Hold the volume — creates a HELD_PLEDGE_PENDING child leaf.
-    const holdResult = await this.ledger.hold({
-      tenantId: receipt.tenantId,
-      sourceReceiptId: receipt.id,
-      quantity: qty,
-      heldStatus: 'HELD_PLEDGE_PENDING',
-      txnType: 'PLEDGE',
-      txnId: pledgeId,
-      actorUserId: callerUserId,
-      idempotencyKey: `pledge:create:${pledgeId}`,
-      metadata: { financierOrgId: dto.financierId },
-    });
-
-    const pledge = await this.prisma.pledge.create({
-      data: {
-        id: pledgeId,
-        tenantId: caller.tenantId,
-        receiptId: receipt.id,
-        heldReceiptId: holdResult.held.id,
-        clientId: callerUserId,
-        financierOrgId: dto.financierId,
-        warehouseId: receipt.warehouseId,
-        quantity: qty,
-        unit: receipt.commodity.unitOfMeasure,
-        valuationAtPledge: valuation?.value,
-        currency: valuation?.currency ?? 'NGN',
-        status: PledgeStatus.PENDING,
-        clientNote: dto.note,
-        expiresAt,
-      },
+    // Hold the volume (a HELD_PLEDGE_PENDING child leaf) and record the
+    // pledge in one transaction, so goods are never held without a pledge
+    // that can release them.
+    const pledge = await withSerializableTx(this.prisma, async (tx) => {
+      await this.security.spendOtp(otp, tx);
+      const { held } = await this.ledger.hold(
+        {
+          tenantId: receipt.tenantId,
+          sourceReceiptId: receipt.id,
+          quantity: qty,
+          heldStatus: 'HELD_PLEDGE_PENDING',
+          txnType: 'PLEDGE',
+          txnId: pledgeId,
+          actorUserId: callerUserId,
+          idempotencyKey: `pledge:create:${pledgeId}`,
+          metadata: { financierOrgId: dto.financierId },
+        },
+        { tx },
+      );
+      const created = await tx.pledge.create({
+        data: {
+          id: pledgeId,
+          tenantId: caller.tenantId,
+          receiptId: receipt.id,
+          heldReceiptId: held.id,
+          clientId: callerUserId,
+          financierOrgId: dto.financierId,
+          warehouseId: receipt.warehouseId,
+          quantity: held.quantity,
+          unit: receipt.commodity.unitOfMeasure,
+          valuationAtPledge: valuation?.value,
+          currency: valuation?.currency ?? 'NGN',
+          status: PledgeStatus.PENDING,
+          clientNote: dto.note,
+          expiresAt,
+        },
+      });
+      return created;
     });
 
     // Notify all financier-org users so their inbox refreshes.
@@ -524,6 +571,16 @@ export class PledgesService {
     };
   }
 
+  /** One of the caller's pledges, for deep links; 404 for anyone else's. */
+  async getMyPledge(callerUserId: string, pledgeId: string) {
+    const p = await this.prisma.pledge.findFirst({
+      where: { id: pledgeId, clientId: callerUserId },
+      include: this.pledgeInclude,
+    });
+    if (!p) throw new NotFoundException('Pledge not found');
+    return this.projectPledge(p);
+  }
+
   /** Client cancels their pledge. Only allowed while PENDING. */
   async cancelPledge(callerUserId: string, pledgeId: string) {
     const p = await this.prisma.pledge.findFirst({
@@ -537,20 +594,22 @@ export class PledgesService {
       });
     }
 
-    // Release the held volume back to ACTIVE.
-    if (p.heldReceiptId) {
-      await this.ledger.release({
-        tenantId: p.tenantId,
-        heldReceiptId: p.heldReceiptId,
-        reason: 'Pledge cancelled by client',
+    // Status and goods move together: CANCELLED only if still PENDING, and
+    // the held leaf goes back to ACTIVE in the same transaction.
+    await withSerializableTx(this.prisma, async (tx) => {
+      const closed = await closePendingPledge(tx, this.ledger, p, {
+        status: PledgeStatus.CANCELLED,
+        releaseReason: 'Pledge cancelled by client',
         actorUserId: callerUserId,
         idempotencyKey: `pledge:cancel:${p.id}`,
       });
-    }
-
-    await this.prisma.pledge.update({
-      where: { id: p.id },
-      data: { status: PledgeStatus.CANCELLED },
+      if (!closed) {
+        throw new ConflictException({
+          code: 'PLEDGE_NOT_PENDING',
+          message:
+            'This pledge was decided or cancelled while your request was in flight.',
+        });
+      }
     });
 
     // Notify the financier — their inbox count needs to drop.
@@ -572,19 +631,33 @@ export class PledgesService {
 
   async listFinancierPledges(
     callerUserId: string,
-    query: { status?: string; page?: string; limit?: string },
+    query: { status?: string; page?: string; limit?: string; search?: string },
   ) {
-    const { financierOrg } = await this.requireFinancierOrg(callerUserId);
-    const page = Math.max(1, parseInt(query.page || '1', 10));
-    const limit = Math.min(100, Math.max(1, parseInt(query.limit || '20', 10)));
+    const { financierOrg } = await this.requireFinancierOrg(callerUserId, {
+      allowSuspended: true,
+    });
+    const { page, limit, skip } = pageParams(query.page, query.limit);
 
     const where: any = { financierOrgId: financierOrg.id };
     if (query.status) where.status = query.status;
+    // Every word must match the client, the receipt or the warehouse, so
+    // "Ada Okafor" or "WR-2026 Kano" finds the pledge (R-17).
+    const words = searchWords(query.search);
+    if (words.length) {
+      where.AND = words.map((w) => ({
+        OR: [
+          { client: { firstName: contains(w) } },
+          { client: { lastName: contains(w) } },
+          { receipt: { receiptNumber: contains(w) } },
+          { warehouse: { name: contains(w) } },
+        ],
+      }));
+    }
 
     const [rows, total] = await Promise.all([
       this.prisma.pledge.findMany({
         where,
-        skip: (page - 1) * limit,
+        skip,
         take: limit,
         orderBy: [{ status: 'asc' }, { createdAt: 'desc' }],
         include: this.pledgeInclude,
@@ -602,7 +675,9 @@ export class PledgesService {
   }
 
   async getFinancierPledgeDetail(callerUserId: string, pledgeId: string) {
-    const { financierOrg } = await this.requireFinancierOrg(callerUserId);
+    const { financierOrg } = await this.requireFinancierOrg(callerUserId, {
+      allowSuspended: true,
+    });
     const p = await this.prisma.pledge.findFirst({
       where: { id: pledgeId, financierOrgId: financierOrg.id },
       include: this.pledgeInclude,
@@ -656,44 +731,92 @@ export class PledgesService {
       });
     }
 
-    // OTP gate — same infra used by withdrawals / loans.
-    await this.security.consumeOtp({
+    // OTP gate: a code requested for this pledge (AZ-09). It is spent in
+    // the transaction below, so a refused acceptance leaves it usable.
+    const otp = await this.security.verifyOtp({
       userId: callerUserId,
       code: dto.otp,
       purpose: 'PLEDGE_ACCEPT',
+      resourceId: p.id,
+      requireResource: true,
     });
 
-    // Ledger: HELD_PLEDGE_PENDING → HELD_LIEN on the leaf.
-    await this.ledger.transitionPledgeToLien({
-      tenantId: p.tenantId,
-      heldReceiptId: p.heldReceiptId,
-      pledgeId: p.id,
-      actorUserId: callerUserId,
-      idempotencyKey: `pledge:accept:${p.id}`,
-      metadata: { note: dto.note ?? null },
-    });
-
-    // Create the Lien + flip pledge status in one transaction.
-    await this.prisma.$transaction(async (tx) => {
-      await tx.lien.create({
-        data: {
+    const heldReceiptId = p.heldReceiptId;
+    // One transaction: re-check the relationship, claim the pledge, flip the
+    // leaf to HELD_LIEN and create the lien. A cancel, reject, expiry or
+    // offboard racing this one either commits first (and this fails with
+    // nothing changed) or waits and then finds the pledge ACCEPTED.
+    await withSerializableTx(this.prisma, async (tx) => {
+      await this.security.spendOtp(otp, tx);
+      // The bank must still be onboarded at this warehouse, and the bank
+      // itself active, at the moment of acceptance (INT-07).
+      const link = await tx.warehouseLink.findFirst({
+        where: {
           tenantId: p.tenantId,
-          pledgeId: p.id,
-          receiptId: p.heldReceiptId!,
-          clientId: p.clientId,
           financierOrgId: p.financierOrgId,
-          quantity: p.quantity,
-          remainingQuantity: p.quantity,
+          warehouseId: p.warehouseId,
           status: 'ACTIVE',
+          financierOrg: { status: 'ACTIVE' },
         },
+        select: { id: true },
       });
-      await tx.pledge.update({
-        where: { id: p.id },
+      if (!link) {
+        throw new ConflictException({
+          code: 'FINANCIER_NOT_ONBOARDED',
+          message:
+            'Your organisation is no longer onboarded at this warehouse, so the pledge cannot be accepted.',
+        });
+      }
+      const moved = await tx.pledge.updateMany({
+        where: { id: p.id, status: 'PENDING', expiresAt: { gt: new Date() } },
         data: {
           status: PledgeStatus.ACCEPTED,
           decidedById: callerUserId,
           decidedAt: new Date(),
           decisionReason: dto.note ?? null,
+        },
+      });
+      if (moved.count === 0) {
+        throw new ConflictException({
+          code: 'PLEDGE_NOT_PENDING',
+          message:
+            'This pledge was decided or cancelled while your request was in flight.',
+        });
+      }
+      // HELD_PLEDGE_PENDING → HELD_LIEN on the leaf.
+      const leaf = await this.ledger.transitionPledgeToLien(
+        {
+          tenantId: p.tenantId,
+          heldReceiptId,
+          pledgeId: p.id,
+          actorUserId: callerUserId,
+          idempotencyKey: `pledge:accept:${p.id}`,
+          metadata: { note: dto.note ?? null },
+        },
+        { tx },
+      );
+      // The lien covers exactly what the leaf holds.
+      await tx.lien.create({
+        data: {
+          tenantId: p.tenantId,
+          pledgeId: p.id,
+          receiptId: leaf.id,
+          clientId: p.clientId,
+          financierOrgId: p.financierOrgId,
+          quantity: leaf.quantity,
+          remainingQuantity: leaf.quantity,
+          status: 'ACTIVE',
+        },
+      });
+      // The decision in the tenant's activity log, with it (AUD-01).
+      await tx.activityLog.create({
+        data: {
+          tenantId: p.tenantId,
+          userId: callerUserId,
+          action: 'pledge.accepted',
+          entityType: 'PLEDGE',
+          entityId: p.id,
+          description: `${p.financierOrg.name} accepted a pledge of ${leaf.quantity.toString()} ${p.unit}; it is now under lien`,
         },
       });
     });
@@ -717,7 +840,9 @@ export class PledgesService {
     pledgeId: string,
     dto: RejectPledgeDto,
   ) {
-    const { financierOrg } = await this.requireFinancierOrg(callerUserId);
+    const { financierOrg } = await this.requireFinancierOrg(callerUserId, {
+      allowSuspended: true,
+    });
     const p = await this.prisma.pledge.findFirst({
       where: { id: pledgeId, financierOrgId: financierOrg.id },
       include: { financierOrg: { select: { name: true } } },
@@ -730,25 +855,35 @@ export class PledgesService {
       });
     }
 
-    // Release the held volume back to ACTIVE.
-    if (p.heldReceiptId) {
-      await this.ledger.release({
-        tenantId: p.tenantId,
-        heldReceiptId: p.heldReceiptId,
-        reason: `Pledge rejected: ${dto.reason}`,
+    await withSerializableTx(this.prisma, async (tx) => {
+      const closed = await closePendingPledge(tx, this.ledger, p, {
+        status: PledgeStatus.REJECTED,
+        data: {
+          decisionReason: dto.reason,
+          decidedById: callerUserId,
+          decidedAt: new Date(),
+        },
+        releaseReason: `Pledge rejected: ${dto.reason}`,
         actorUserId: callerUserId,
         idempotencyKey: `pledge:reject:${p.id}`,
       });
-    }
-
-    await this.prisma.pledge.update({
-      where: { id: p.id },
-      data: {
-        status: PledgeStatus.REJECTED,
-        decisionReason: dto.reason,
-        decidedById: callerUserId,
-        decidedAt: new Date(),
-      },
+      if (!closed) {
+        throw new ConflictException({
+          code: 'PLEDGE_NOT_PENDING',
+          message:
+            'This pledge was decided or cancelled while your request was in flight.',
+        });
+      }
+      await tx.activityLog.create({
+        data: {
+          tenantId: p.tenantId,
+          userId: callerUserId,
+          action: 'pledge.rejected',
+          entityType: 'PLEDGE',
+          entityId: p.id,
+          description: `${p.financierOrg.name} rejected a pledge of ${p.quantity.toString()} ${p.unit}: ${dto.reason}`,
+        },
+      });
     });
 
     void this.notifications
@@ -796,18 +931,18 @@ export class PledgesService {
     let expired = 0;
     for (const p of stale) {
       try {
-        if (p.heldReceiptId) {
-          await this.ledger.release({
-            tenantId: p.tenantId,
-            heldReceiptId: p.heldReceiptId,
-            reason: 'Pledge expired (TTL elapsed with no decision)',
+        // Only if it is still PENDING and past expiry at commit time: an
+        // accept that won the race leaves it alone.
+        const closed = await withSerializableTx(this.prisma, (tx) =>
+          closePendingPledge(tx, this.ledger, p, {
+            status: PledgeStatus.EXPIRED,
+            data: { decidedAt: new Date() },
+            where: { expiresAt: { lte: new Date() } },
+            releaseReason: 'Pledge expired (TTL elapsed with no decision)',
             idempotencyKey: `pledge:expire:${p.id}`,
-          });
-        }
-        await this.prisma.pledge.update({
-          where: { id: p.id },
-          data: { status: PledgeStatus.EXPIRED, decidedAt: new Date() },
-        });
+          }),
+        );
+        if (!closed) continue;
         expired++;
 
         void this.notifications
@@ -841,19 +976,11 @@ export class PledgesService {
   // Helpers
   // ═══════════════════════════════════════════════════════════════════════
 
-  private async notifyFinancierUsers(
+  private notifyFinancierUsers(
     financierOrgId: string,
     payload: Parameters<NotificationsService['notifyUser']>[1],
   ) {
-    const users = await this.prisma.user.findMany({
-      where: { financierOrgId, status: 'ACTIVE' },
-      select: { id: true },
-    });
-    await Promise.all(
-      users.map((u) =>
-        this.notifications.notifyUser(u.id, payload).catch(() => undefined),
-      ),
-    );
+    return this.notifications.notifyFinancierOrg(financierOrgId, payload);
   }
 
   // ─── Projection ────────────────────────────────────────────────────────

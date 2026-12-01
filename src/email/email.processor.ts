@@ -1,12 +1,9 @@
 import { Logger } from '@nestjs/common';
-import {
-  OnWorkerEvent,
-  Processor,
-  WorkerHost,
-} from '@nestjs/bullmq';
-import { Job } from 'bullmq';
+import { OnWorkerEvent, Processor, WorkerHost } from '@nestjs/bullmq';
+import { Job, UnrecoverableError } from 'bullmq';
 import { createTransport, Transporter } from 'nodemailer';
-import { EMAIL_QUEUE_NAME, EmailJobPayload } from './email.types';
+import { EMAIL_QUEUE_NAME, EmailJobPayload, maskEmail } from './email.types';
+import { redisOptions } from '../common/redis';
 
 /**
  * Background worker that drains the `email` queue and ships each job via
@@ -26,23 +23,41 @@ import { EMAIL_QUEUE_NAME, EmailJobPayload } from './email.types';
  *      propagate; we only swallow input-shape errors so they don't burn
  *      the retry budget on a malformed payload.
  */
-@Processor(EMAIL_QUEUE_NAME)
+// The worker's own connection keeps ioredis's defaults, so it waits out a
+// Redis outage and resumes; the producer fails fast instead (email.module).
+// Three jobs at a time, matching the SMTP pool below.
+@Processor(EMAIL_QUEUE_NAME, { connection: redisOptions(), concurrency: 3 })
 export class EmailProcessor extends WorkerHost {
   private readonly log = new Logger(EmailProcessor.name);
   private readonly transporter: Transporter;
   private readonly from: string;
+  /** EMAIL_TRANSPORT=log: write emails to the log instead of sending. */
+  private readonly toLog: boolean;
 
   constructor() {
     super();
 
-    const host = process.env.SMTP_HOST ?? 'smtp.gmail.com';
-    const port = Number(process.env.SMTP_PORT ?? 465);
+    // For local work without a mail server (R-16, the FE's question F):
+    // every email's subject and text, codes and links included, go to the
+    // log. Never in production, where it would put secrets in the logs.
+    this.toLog = process.env.EMAIL_TRANSPORT === 'log';
+    if (this.toLog && process.env.NODE_ENV === 'production') {
+      throw new Error('EMAIL_TRANSPORT=log is refused in production.');
+    }
+
+    // `||`: a blank line in .env means the default, as it does elsewhere.
+    const host = process.env.SMTP_HOST || 'smtp.gmail.com';
+    const port = Number(process.env.SMTP_PORT || 465);
     const user = process.env.SMTP_USER;
     const pass = process.env.SMTP_PASS;
     this.from =
-      process.env.SMTP_FROM ?? (user ? `SecureStore <${user}>` : 'SecureStore');
+      process.env.SMTP_FROM || (user ? `SecureStore <${user}>` : 'SecureStore');
 
-    if (!user || !pass) {
+    if (this.toLog) {
+      this.log.warn(
+        'EMAIL_TRANSPORT=log: emails are written to this log, not sent.',
+      );
+    } else if (!user || !pass) {
       this.log.warn(
         'SMTP_USER / SMTP_PASS not configured — outbound email will fail at send time. Set both in .env and restart.',
       );
@@ -65,15 +80,20 @@ export class EmailProcessor extends WorkerHost {
   async process(job: Job<EmailJobPayload>): Promise<{ messageId: string }> {
     const { to, subject, text, html } = job.data;
     if (!to || !subject || !text) {
-      // Malformed payload — don't burn retries on something that will
-      // never succeed. Throwing a non-Error string disables retry by
-      // surfacing as a permanent failure; we log explicitly so the
-      // operator sees why.
+      // Malformed payload: it will never succeed, so fail it for good
+      // instead of burning retries, and say why.
       this.log.error(
         `job ${job.id} dropped: payload missing required field(s) ` +
           `(to=${!!to} subject=${!!subject} text=${!!text})`,
       );
-      throw new Error('Email job payload is missing required fields.');
+      throw new UnrecoverableError(
+        'Email job payload is missing required fields.',
+      );
+    }
+
+    if (this.toLog) {
+      this.log.log(`[email to ${to}] ${subject}\n${text}\n[end of email]`);
+      return { messageId: `log-${job.id}` };
     }
 
     const info = await this.transporter.sendMail({
@@ -90,14 +110,14 @@ export class EmailProcessor extends WorkerHost {
   @OnWorkerEvent('active')
   onActive(job: Job<EmailJobPayload>) {
     this.log.log(
-      `job ${job.id} started: name=${job.name} to=${job.data.to} attempt=${job.attemptsMade + 1}/${job.opts.attempts ?? 1}`,
+      `job ${job.id} started: kind=${job.data.kind ?? job.name} to=${maskEmail(job.data.to ?? '')} attempt=${job.attemptsMade + 1}/${job.opts.attempts ?? 1}`,
     );
   }
 
   @OnWorkerEvent('completed')
   onCompleted(job: Job<EmailJobPayload>, result: { messageId: string }) {
     this.log.log(
-      `job ${job.id} delivered: messageId=${result?.messageId} to=${job.data.to}`,
+      `job ${job.id} delivered: messageId=${result?.messageId} to=${maskEmail(job.data.to ?? '')}`,
     );
   }
 
@@ -108,9 +128,11 @@ export class EmailProcessor extends WorkerHost {
       return;
     }
     const attemptsLeft = (job.opts.attempts ?? 1) - job.attemptsMade;
-    const level: 'warn' | 'error' = attemptsLeft > 0 ? 'warn' : 'error';
+    // The last failure is an ERROR, so alerting can page on it.
+    const final = attemptsLeft <= 0 || err instanceof UnrecoverableError;
+    const level: 'warn' | 'error' = final ? 'error' : 'warn';
     this.log[level](
-      `job ${job.id} failed: to=${job.data.to} attempt=${job.attemptsMade}/${job.opts.attempts ?? 1} attemptsLeft=${attemptsLeft} reason=${err.message}`,
+      `job ${job.id} failed: kind=${job.data.kind ?? job.name} to=${maskEmail(job.data.to ?? '')} attempt=${job.attemptsMade}/${job.opts.attempts ?? 1} attemptsLeft=${attemptsLeft} reason=${err.message}`,
     );
   }
 }

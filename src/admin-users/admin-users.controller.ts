@@ -6,6 +6,7 @@ import {
   Param,
   Post,
   UseGuards,
+  Patch,
 } from '@nestjs/common';
 import {
   ApiBearerAuth,
@@ -18,7 +19,7 @@ import { RolesGuard } from '../auth/roles.guard';
 import { Roles } from '../auth/roles.decorator';
 import { CurrentUser } from '../common/decorators/user.decorator';
 import { AdminUsersService } from './admin-users.service';
-import { DisableUserDto } from './dto/admin-users.dto';
+import { DisableUserDto, UpdateContactEmailDto } from './dto/admin-users.dto';
 
 /**
  * Global-Admin person-level user administration. Distinct from the
@@ -63,5 +64,33 @@ export class AdminUsersController {
     @Param('userId') userId: string,
   ) {
     return this.service.enableUser(callerId, userId);
+  }
+
+  @Post(':userId/password-reset')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary:
+      'Email the user the standard password reset link (FLOW-09), for example to recover a tenant admin. Goes to their contact email. Refused (400 USER_INACTIVE) for a disabled account: enable it first. Returns { sentTo } (masked). Audited.',
+  })
+  @ApiParam({ name: 'userId' })
+  sendPasswordReset(
+    @CurrentUser('id') callerId: string,
+    @Param('userId') userId: string,
+  ) {
+    return this.service.sendPasswordReset(callerId, userId);
+  }
+
+  @Patch(':userId/contact-email')
+  @ApiOperation({
+    summary:
+      "Correct a user's contact email (FLOW-09): where reset links, codes and notices go. The sign-in email is unchanged. Audited.",
+  })
+  @ApiParam({ name: 'userId' })
+  updateContactEmail(
+    @CurrentUser('id') callerId: string,
+    @Param('userId') userId: string,
+    @Body() dto: UpdateContactEmailDto,
+  ) {
+    return this.service.updateContactEmail(callerId, userId, dto.contactEmail);
   }
 }

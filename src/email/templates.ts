@@ -141,6 +141,8 @@ export function renderTransactionOtpEmail(args: {
   code: string;
   purpose: string;
   expiresInMinutes: number;
+  /** What the code approves, e.g. "a withdrawal of … from receipt …". */
+  detail?: string;
 }): RenderedEmail {
   const niceName = humanizePurpose(args.purpose);
   const subject = `Your ${BRAND} ${niceName} code`;
@@ -157,6 +159,9 @@ export function renderTransactionOtpEmail(args: {
     '',
     `It expires in ${ttl}.`,
     '',
+    ...(args.detail
+      ? [`It approves ${args.detail}. Only share it if you agreed to this.`, '']
+      : []),
     "If you didn't request this, ignore this email and consider changing",
     'your password — someone may know your sign-in details.',
     '',
@@ -173,7 +178,14 @@ export function renderTransactionOtpEmail(args: {
     ${escapeHtml(args.code)}
   </div>
   <div style="margin-top:8px;font-size:12px;color:${MUTED};">expires in ${ttl}</div>
-</div>
+</div>${
+    args.detail
+      ? `
+<p style="margin:0 0 18px;font-size:15px;line-height:1.55;color:${INK};">
+  It approves ${escapeHtml(args.detail)}. Only share it if you agreed to this.
+</p>`
+      : ''
+  }
 <p style="margin:0;font-size:13px;color:${MUTED};line-height:1.55;">
   If you didn't request this, ignore the email and consider changing your password — someone may know your sign-in details.
 </p>`;
@@ -181,72 +193,145 @@ export function renderTransactionOtpEmail(args: {
   return { subject, text, html: shell({ preheader, body }) };
 }
 
-export function renderWelcomeEmail(args: {
+/**
+ * The first email of an account someone else created: the sign-in email
+ * and a link to set a password (SEC-09). It never carries a password, so
+ * nobody but the account's owner ever knows one.
+ */
+export function renderAccountInviteEmail(args: {
   firstName?: string | null;
+  /** Who set the account up, as the sentence's subject: "Your warehouse manager". */
+  invitedBy: string;
   loginEmail: string;
-  tempPassword: string;
-  clientCode: string;
+  setPasswordUrl: string;
+  expiresInHours: number;
+  /** A reference worth keeping, such as the client ID. */
+  reference?: { label: string; value: string };
   signInUrl: string;
 }): RenderedEmail {
-  const subject = `Welcome to ${BRAND} — your account is ready`;
+  const subject = `Welcome to ${BRAND}: set your password`;
   const greeting = args.firstName ? `Hi ${args.firstName},` : 'Hi,';
-  const preheader = `Your ${BRAND} login is ready — sign in and change your temporary password.`;
+  const ttl = `${args.expiresInHours} hours`;
+  const preheader = `Your ${BRAND} account is ready. Set your password within ${ttl}.`;
+  const rows: [string, string][] = [
+    ['Sign-in email', args.loginEmail],
+    ...(args.reference
+      ? [[args.reference.label, args.reference.value] as [string, string]]
+      : []),
+  ];
 
   const text = [
     greeting,
     '',
-    `Your warehouse manager has created a ${BRAND} account for you.`,
-    `Use these credentials to sign in:`,
+    `${args.invitedBy} has created a ${BRAND} account for you.`,
     '',
-    `   Login email:        ${args.loginEmail}`,
-    `   Temporary password: ${args.tempPassword}`,
-    `   Client ID:          ${args.clientCode}`,
+    ...rows.map(([label, value]) => `   ${label}: ${value}`),
     '',
-    'For your security, please sign in and change the temporary password',
-    'as soon as possible. You will be asked to verify the change with a code',
-    'sent to this email address.',
+    `Set your password within ${ttl} with this link:`,
+    args.setPasswordUrl,
     '',
-    `Sign in here: ${args.signInUrl}`,
+    `Then sign in here: ${args.signInUrl}`,
     '',
-    "If you didn't expect this email, please contact your warehouse manager.",
+    "If you didn't expect this email, you can ignore it.",
     '',
     `— ${BRAND}`,
   ].join('\n');
 
+  const details = rows
+    .map(
+      ([label, value], i) => `
+  <div style="display:block;${i < rows.length - 1 ? 'margin-bottom:8px;' : ''}">
+    <span style="color:${MUTED};font-size:12px;text-transform:uppercase;letter-spacing:0.6px;display:block;">${escapeHtml(label)}</span>
+    <span style="font-family:'SFMono-Regular',Menlo,Consolas,monospace;font-size:14px;font-weight:600;">${escapeHtml(value)}</span>
+  </div>`,
+    )
+    .join('');
+
   const body = `
 <p style="margin:0 0 12px;font-size:16px;font-weight:600;color:${INK};">${escapeHtml(greeting)}</p>
 <p style="margin:0 0 18px;font-size:15px;line-height:1.55;color:${INK};">
-  Your warehouse manager has created a ${BRAND} account for you. Use the credentials below to sign in for the first time.
+  ${escapeHtml(args.invitedBy)} has created a ${BRAND} account for you. Set your password to start using it.
 </p>
-<div style="margin:0 0 24px;padding:16px 18px;border:1px solid ${BORDER};background:#F8FAFC;border-radius:10px;font-size:14px;line-height:1.65;color:${INK};">
-  <div style="display:block;margin-bottom:8px;">
-    <span style="color:${MUTED};font-size:12px;text-transform:uppercase;letter-spacing:0.6px;display:block;">Login email</span>
-    <span style="font-family:'SFMono-Regular',Menlo,Consolas,monospace;font-size:14px;font-weight:600;">${escapeHtml(args.loginEmail)}</span>
-  </div>
-  <div style="display:block;margin-bottom:8px;">
-    <span style="color:${MUTED};font-size:12px;text-transform:uppercase;letter-spacing:0.6px;display:block;">Temporary password</span>
-    <span style="font-family:'SFMono-Regular',Menlo,Consolas,monospace;font-size:14px;font-weight:600;">${escapeHtml(args.tempPassword)}</span>
-  </div>
-  <div style="display:block;">
-    <span style="color:${MUTED};font-size:12px;text-transform:uppercase;letter-spacing:0.6px;display:block;">Client ID</span>
-    <span style="font-family:'SFMono-Regular',Menlo,Consolas,monospace;font-size:14px;font-weight:600;">${escapeHtml(args.clientCode)}</span>
-  </div>
+<div style="margin:0 0 24px;padding:16px 18px;border:1px solid ${BORDER};background:#F8FAFC;border-radius:10px;font-size:14px;line-height:1.65;color:${INK};">${details}
 </div>
 <table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 24px;">
   <tr><td style="border-radius:8px;background:${ACCENT};">
-    <a href="${escapeHtml(args.signInUrl)}" style="display:inline-block;padding:12px 22px;font-size:15px;font-weight:600;color:#FFFFFF;text-decoration:none;border-radius:8px;">
-      Sign in to ${BRAND}
+    <a href="${escapeHtml(args.setPasswordUrl)}" style="display:inline-block;padding:12px 22px;font-size:15px;font-weight:600;color:#FFFFFF;text-decoration:none;border-radius:8px;">
+      Set your password
     </a>
   </td></tr>
 </table>
-<p style="margin:0 0 14px;font-size:13px;color:${MUTED};line-height:1.55;">
-  <strong style="color:${INK};">Important:</strong> please change the temporary password as soon as you sign in. We'll send a one-time code to <strong style="color:${INK};">this email address</strong> to confirm the change — make sure you have access to this inbox before you start.
+<p style="margin:0 0 6px;font-size:13px;color:${MUTED};">
+  The link works once, for the next <strong style="color:${INK};">${ttl}</strong>. Button not working? Paste this URL into your browser:
+</p>
+<p style="margin:0 0 24px;font-size:13px;line-height:1.5;word-break:break-all;">
+  <a href="${escapeHtml(args.setPasswordUrl)}" style="color:${ACCENT};text-decoration:underline;">${escapeHtml(args.setPasswordUrl)}</a>
 </p>
 <p style="margin:0;font-size:13px;color:${MUTED};line-height:1.55;">
-  If you didn't expect this email, please contact your warehouse manager.
+  If you didn't expect this email, you can ignore it.
 </p>`;
 
   return { subject, text, html: shell({ preheader, body }) };
+}
+
+/**
+ * A notice (S-5, B-15): something happened that the person should know
+ * about outside the app. A security notice (a changed password, PIN,
+ * two-factor setting, contact email or bank details, or a locked PIN) adds
+ * advice for when it wasn't them.
+ */
+export function renderNoticeEmail(args: {
+  firstName?: string | null;
+  /** What happened: "Your password was changed". */
+  headline: string;
+  details?: string[];
+  /** For a security notice: what to do if it wasn't them. */
+  advice?: string;
+  /** "Open SecureStore" button target. */
+  actionUrl?: string;
+}): RenderedEmail {
+  const subject = `${BRAND}: ${args.headline}`;
+  const greeting = args.firstName ? `Hi ${args.firstName},` : 'Hi,';
+  const when = new Date().toUTCString();
+  const lines = [args.headline + '.', ...(args.details ?? [])];
+
+  const text = [
+    greeting,
+    '',
+    ...lines,
+    `When: ${when}`,
+    ...(args.advice ? ['', args.advice] : []),
+    ...(args.actionUrl ? ['', `Open ${BRAND}: ${args.actionUrl}`] : []),
+    '',
+    `— ${BRAND}`,
+  ].join('\n');
+
+  const button = args.actionUrl
+    ? `
+<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin:0 0 20px;">
+  <tr><td style="border-radius:8px;background:${ACCENT};">
+    <a href="${escapeHtml(args.actionUrl)}" style="display:inline-block;padding:10px 20px;font-size:14px;font-weight:600;color:#FFFFFF;text-decoration:none;border-radius:8px;">
+      Open ${BRAND}
+    </a>
+  </td></tr>
+</table>`
+    : '';
+  const body = `
+<p style="margin:0 0 12px;font-size:16px;font-weight:600;color:${INK};">${escapeHtml(greeting)}</p>
+${lines
+  .map(
+    (line) =>
+      `<p style="margin:0 0 10px;font-size:15px;line-height:1.55;color:${INK};">${escapeHtml(line)}</p>`,
+  )
+  .join('\n')}
+<p style="margin:0 0 18px;font-size:13px;color:${MUTED};">When: ${escapeHtml(when)}</p>${button}
+${args.advice ? `<p style="margin:0;font-size:13px;color:${MUTED};line-height:1.55;">${escapeHtml(args.advice)}</p>` : ''}`;
+
+  return {
+    subject,
+    text,
+    html: shell({ preheader: args.headline, body }),
+  };
 }
 
 export function renderTestEmail(): RenderedEmail {

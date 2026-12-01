@@ -15,8 +15,11 @@ describe('AppController', () => {
   });
 
   describe('root', () => {
-    it('should return "Hello World!"', () => {
-      expect(appController.getHello()).toBe('Hello World!');
+    it('names the service and its health check', () => {
+      expect(appController.getHello()).toEqual({
+        service: 'secure-store-api',
+        health: '/store/v1/health/ready',
+      });
     });
   });
 });

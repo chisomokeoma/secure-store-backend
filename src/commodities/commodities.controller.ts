@@ -1,4 +1,11 @@
-import { Controller, Get, Param, Query, UseGuards } from '@nestjs/common';
+import {
+  Controller,
+  Get,
+  NotImplementedException,
+  Param,
+  Query,
+  UseGuards,
+} from '@nestjs/common';
 import {
   ApiTags,
   ApiOperation,
@@ -66,15 +73,16 @@ export class CommoditiesController {
     });
   }
 
+  // Not built: 501 with a code rather than a 200 with placeholder text
+  // (R-13).
   @Get(':id/export')
-  @ApiOperation({ summary: 'Export commodity data' })
+  @ApiOperation({ summary: 'Export commodity data (not available yet)' })
   @ApiParam({ name: 'id' })
-  @ApiQuery({ name: 'format', required: false })
-  @ApiResponse({ status: 200, description: 'Exported file buffer' })
-  exportCommodityData(
-    @Param('id') id: string,
-    @Query('format') format?: string,
-  ) {
-    return 'Export Stub';
+  @ApiResponse({ status: 501, description: 'NOT_IMPLEMENTED' })
+  exportCommodityData(): never {
+    throw new NotImplementedException({
+      code: 'NOT_IMPLEMENTED',
+      message: 'Commodity export is not available yet.',
+    });
   }
 }

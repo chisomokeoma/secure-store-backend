@@ -1,12 +1,15 @@
 import { Injectable, NotFoundException } from '@nestjs/common';
 import { Prisma, ReceiptStatus } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { toNum } from '../common/decimal';
+import { AccessScope, ownRowScope } from '../common/access-scope';
 import { InventoryQueryService } from '../inventory/inventory-query.service';
 import {
   statusesForGroup,
   deriveGroup,
   HELD_STATUSES,
 } from '../inventory/inventory.types';
+import { contains, pageParams, searchWords } from '../common/pagination';
 
 // The four UI tabs on the client's Receipt Management page:
 // - ALL       → everything except SPLIT internal nodes
@@ -31,19 +34,19 @@ export class ReceiptsService {
       page?: string;
       limit?: string;
       search?: string;
+      pledgeable?: boolean;
     },
-    forClientId?: string,
+    scope: AccessScope,
   ) {
-    const page = parseInt(filters.page || '1', 10);
-    const limit = parseInt(filters.limit || '20', 10);
-    const skip = (page - 1) * limit;
+    // Bounded: at most 100 a page, and no NaN or negative values (R-09).
+    const { page, limit, skip } = pageParams(filters.page, filters.limit, 20);
 
     const where: Prisma.ReceiptWhereInput = {
       tenantId,
       // SPLIT internal nodes are superseded parents — never user-facing.
       status: { notIn: [ReceiptStatus.SPLIT] },
+      ...ownRowScope(scope),
     };
-    if (forClientId) where.clientId = forClientId;
 
     // Status filter: accepts the four UI tab keys (ACTIVE/LIENED/PLEDGE/CANCELLED)
     // OR a raw ReceiptStatus value for fine-grained filtering.
@@ -54,20 +57,27 @@ export class ReceiptsService {
         where.status = { in: statusesForGroup('CANCELLED') };
       else if (s === 'LIENED' || s === 'PLEDGE')
         where.status = { in: statusesForGroup('LIENED') };
-      else if ((ReceiptStatus as any)[s])
-        where.status = s as ReceiptStatus;
+      else if ((ReceiptStatus as any)[s]) where.status = s as ReceiptStatus;
     }
 
-    if (filters.search) {
-      where.OR = [
-        { receiptNumber: { contains: filters.search, mode: 'insensitive' } },
-        {
-          commodity: {
-            name: { contains: filters.search, mode: 'insensitive' },
-          },
-        },
-      ];
+    // What a pledge can be made from: an active, approved receipt that
+    // isn't a split parent (the rule PledgesService enforces), R-74.
+    if (filters.pledgeable) {
+      where.status = ReceiptStatus.ACTIVE;
+      where.approvalStatus = 'APPROVED';
+      where.isParent = false;
     }
+
+    // Every word must match the receipt number, the commodity or the
+    // warehouse, so the pledge picker can search here.
+    where.AND = searchWords(filters.search).map((w) => ({
+      OR: [
+        { receiptNumber: contains(w) },
+        { commodity: { name: contains(w) } },
+        { warehouse: { name: contains(w) } },
+        { warehouse: { code: contains(w) } },
+      ],
+    }));
 
     const [receipts, total] = await Promise.all([
       this.prisma.receipt.findMany({
@@ -129,10 +139,8 @@ export class ReceiptsService {
    * still reads. SPLIT internal nodes are excluded from `total` and every
    * bucket so the four tab badges sum to `total`.
    */
-  async getReceiptStats(tenantId: string, forClientId?: string) {
-    const cs: Prisma.ReceiptWhereInput = forClientId
-      ? { clientId: forClientId }
-      : {};
+  async getReceiptStats(tenantId: string, scope: AccessScope) {
+    const cs: Prisma.ReceiptWhereInput = ownRowScope(scope);
     const notSplit: Prisma.ReceiptWhereInput = {
       status: { notIn: [ReceiptStatus.SPLIT] },
     };
@@ -191,17 +199,17 @@ export class ReceiptsService {
    * client sees the same provenance / lineage / timeline that the tenant
    * admin sees on the equivalent admin view. Scoping is done HERE (the
    * inventory query is tenant-scoped only) so a client can't fetch
-   * someone else's receipt by id.
+   * someone else's receipt by id, nor a manager another warehouse's.
    */
-  async getReceiptDetail(tenantId: string, id: string, forClientId?: string) {
-    // Authorisation gate: if the caller is a CLIENT, the receipt must be
-    // theirs. Decoupled from the data fetch so a 404 is returned both for
+  async getReceiptDetail(tenantId: string, id: string, scope: AccessScope) {
+    // Authorisation gate: a client's own receipt, a manager's warehouses.
+    // Decoupled from the data fetch so a 404 is returned both for
     // "doesn't exist" and "exists but not yours" — no enumeration.
     const ownership = await this.prisma.receipt.findFirst({
       where: {
         id,
         tenantId,
-        ...(forClientId ? { clientId: forClientId } : {}),
+        ...ownRowScope(scope),
       },
       select: { id: true },
     });
@@ -275,8 +283,8 @@ export class ReceiptsService {
         id: w.id,
         reference: w.reference,
         status: w.status,
-        quantity: w.quantity,
-        amount: w.totalFee,
+        quantity: toNum(w.quantity),
+        amount: toNum(w.totalFee),
         requestedAt: w.createdAt,
       });
     }
@@ -287,7 +295,7 @@ export class ReceiptsService {
         reference: l.reference,
         status: l.status,
         quantity: null,
-        amount: l.amount,
+        amount: toNum(l.amount),
         requestedAt: l.createdAt,
       });
     }
@@ -297,8 +305,8 @@ export class ReceiptsService {
         id: t.id,
         reference: t.reference,
         status: t.status,
-        quantity: t.quantity,
-        amount: t.totalPrice,
+        quantity: toNum(t.quantity),
+        amount: toNum(t.totalPrice),
         requestedAt: t.createdAt,
       });
     }

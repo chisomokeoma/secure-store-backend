@@ -1,0 +1,452 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>SecureStore Backend Overview</title>
+<style>
+  @page {
+    size: A4;
+    margin: 18mm 17mm 20mm;
+    @bottom-left {
+      content: "SecureStore backend overview · 8 November 2026";
+      font: 7.5pt "Helvetica Neue", Arial, sans-serif;
+      color: #6b7671;
+    }
+    @bottom-right {
+      content: "Page " counter(page) " of " counter(pages);
+      font: 7.5pt "Helvetica Neue", Arial, sans-serif;
+      color: #6b7671;
+    }
+  }
+  :root {
+    --ink: #17211d;
+    --muted: #55615b;
+    --rule: #d5ddd8;
+    --soft: #f1f5f2;
+    --accent: #1e5b43;
+    --accent-soft: #e3efe8;
+    --todo: #8a4b08;
+    --todo-soft: #fbf0e1;
+    --decide: #2f4d8a;
+    --decide-soft: #e7edf8;
+  }
+  * { box-sizing: border-box; }
+  html { background: #fff; }
+  body {
+    margin: 0;
+    color: var(--ink);
+    background: #fff;
+    font: 10pt/1.5 "Helvetica Neue", Helvetica, Arial, sans-serif;
+  }
+  h1, h2, h3 {
+    font-family: "Avenir Next", "Helvetica Neue", Arial, sans-serif;
+    text-wrap: balance;
+    margin: 0;
+  }
+  h1 { font-size: 24pt; font-weight: 600; line-height: 1.15; letter-spacing: -0.01em; }
+  h2 {
+    font-size: 14pt;
+    font-weight: 600;
+    color: var(--accent);
+    margin: 22pt 0 7pt;
+    padding-top: 9pt;
+    border-top: 1.2pt solid var(--accent);
+    break-after: avoid;
+  }
+  h2 .num { color: var(--muted); font-weight: 500; margin-right: 6pt; }
+  h3 { font-size: 10.5pt; font-weight: 600; margin: 12pt 0 4pt; break-after: avoid; }
+  p { margin: 0 0 6pt; max-width: 165mm; }
+  ul { margin: 0 0 7pt; padding-left: 14pt; }
+  li { margin: 0 0 2.5pt; }
+  li::marker { color: var(--accent); }
+  strong { font-weight: 600; }
+  .masthead { padding-bottom: 12pt; border-bottom: 0.6pt solid var(--rule); margin-bottom: 4pt; }
+  .eyebrow {
+    font: 600 8pt "Avenir Next", Arial, sans-serif;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    color: var(--accent);
+    margin-bottom: 6pt;
+  }
+  .lede { font-size: 11pt; color: var(--muted); margin-top: 7pt; max-width: 160mm; }
+  .meta { font-size: 8.5pt; color: var(--muted); margin-top: 8pt; }
+  .contents { columns: 2; column-gap: 12mm; font-size: 9pt; margin: 10pt 0 0; padding: 0; list-style: none; }
+  .contents li { margin: 0 0 2pt; }
+  .contents span { color: var(--muted); display: inline-block; width: 14pt; }
+  .flow { display: grid; grid-template-columns: repeat(4, 1fr); gap: 6pt; margin: 8pt 0 10pt; }
+  .flow div {
+    background: var(--soft);
+    border-left: 2pt solid var(--accent);
+    padding: 6pt 7pt;
+    font-size: 8.8pt;
+    line-height: 1.4;
+    break-inside: avoid;
+  }
+  .flow b { display: block; font: 600 8pt "Avenir Next", Arial, sans-serif; color: var(--accent); margin-bottom: 2pt; }
+  table { width: 100%; border-collapse: collapse; margin: 4pt 0 10pt; font-size: 8.8pt; line-height: 1.4; }
+  th {
+    text-align: left;
+    font: 600 8pt "Avenir Next", Arial, sans-serif;
+    letter-spacing: 0.03em;
+    color: var(--muted);
+    border-bottom: 0.9pt solid var(--ink);
+    padding: 4pt 6pt 4pt 0;
+  }
+  td { vertical-align: top; border-bottom: 0.5pt solid var(--rule); padding: 5pt 6pt 5pt 0; }
+  tr { break-inside: avoid; }
+  td:first-child { font-weight: 600; }
+  td:first-child ul { font-weight: 400; margin-top: 2pt; }
+  td ul { margin: 0; padding-left: 11pt; }
+  td li { margin: 0 0 1.5pt; }
+  .tag {
+    display: inline-block;
+    font: 600 7.2pt "Avenir Next", Arial, sans-serif;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    padding: 1pt 5pt;
+    border-radius: 2pt;
+    white-space: nowrap;
+  }
+  .ready { color: var(--accent); background: var(--accent-soft); }
+  .todo { color: var(--todo); background: var(--todo-soft); }
+  .decide { color: var(--decide); background: var(--decide-soft); }
+  .note {
+    background: var(--soft);
+    padding: 7pt 9pt;
+    font-size: 9pt;
+    margin: 6pt 0 10pt;
+    break-inside: avoid;
+  }
+  .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 0 10mm; }
+  .cols > div { break-inside: avoid; }
+  dl { display: grid; grid-template-columns: 34mm 1fr; gap: 3pt 8pt; font-size: 9pt; margin: 4pt 0 0; }
+  dt { font-weight: 600; }
+  dd { margin: 0; color: var(--ink); }
+  .keep { break-inside: avoid; }
+  .page-break { break-before: page; }
+</style>
+</head>
+<body>
+
+<header class="masthead">
+  <div class="eyebrow">SecureStore · Backend</div>
+  <h1>The SecureStore backend, in plain words</h1>
+  <p class="lede">What we built, who can do what, how the system is kept safe, and what's still needed to go live.</p>
+  <p class="meta">For the SecureStore team and partners · 8 November 2026 · Reflects branch <code>fix/phase-0-containment</code>, which isn't merged or deployed yet.</p>
+  <ul class="contents">
+    <li><span>1</span>What SecureStore does</li>
+    <li><span>2</span>What we built</li>
+    <li><span>3</span>Who can do what</li>
+    <li><span>4</span>How it's kept safe</li>
+    <li><span>5</span>Can someone tamper with sign-in?</li>
+    <li><span>6</span>What we need to go live</li>
+    <li><span>7</span>Where we are</li>
+    <li><span>8</span>Decisions we need</li>
+    <li><span>9</span>Words used here</li>
+  </ul>
+</header>
+
+<h2><span class="num">1</span>What SecureStore does</h2>
+<p>SecureStore keeps a trusted digital record of goods stored in warehouses, so the goods can be traded or used to borrow money without being moved.</p>
+<div class="flow">
+  <div><b>1. Deposit</b>A farmer, trader or company brings goods, such as maize, to a warehouse. Staff check the weight and quality.</div>
+  <div><b>2. Receipt</b>SecureStore issues a digital warehouse receipt: what was stored, its grade, how much, where and when.</div>
+  <div><b>3. Use it</b>The owner can take goods out (paying storage fees), sell them on the marketplace, or pledge them to a bank for a loan.</div>
+  <div><b>4. Bank hold</b>While a bank holds pledged goods, nobody can take them out until the bank releases them.</div>
+</div>
+<p>A receipt can be split. For example, 100 tonnes can become 25 tonnes held by a bank and 75 tonnes the owner can still use.</p>
+<p>The <strong>backend</strong> is the part nobody sees. It stores the records, enforces the rules, checks who's allowed to do what, and sends the emails and texts. The <strong>frontend</strong> is the website people use, and it talks to the backend for everything.</p>
+
+<h2><span class="num">2</span>What we built</h2>
+<div class="cols">
+  <div>
+    <ul>
+      <li><strong>Accounts and sign-in</strong> for five kinds of user, plus a shared sign-in at each warehouse desk.</li>
+      <li><strong>Separate organisations.</strong> Each warehouse operator sees only its own staff, warehouses, depositors and goods.</li>
+      <li><strong>Deposits,</strong> with quality grading and approval by an administrator.</li>
+      <li><strong>Withdrawals:</strong> the storage fee is worked out from the organisation's price list, then comes payment, approval and dispatch.</li>
+      <li><strong>A marketplace</strong> for selling receipts.</li>
+      <li><strong>Pledges and liens:</strong> banks accept goods as security for a loan, then release them.</li>
+    </ul>
+  </div>
+  <div>
+    <ul>
+      <li><strong>A stock ledger</strong> that records every movement of goods, so the books always add up. It's checked every hour.</li>
+      <li><strong>Dashboards, reports and exports</strong> for each role.</li>
+      <li><strong>Emails and texts:</strong> sign-in links, one-time codes and notices of important events, plus notifications inside the app.</li>
+      <li><strong>Documents</strong> such as ID cards, agreements and court orders, readable only by people allowed to see them.</li>
+      <li><strong>An audit trail</strong> of who did what, and when.</li>
+    </ul>
+  </div>
+</div>
+
+<h2><span class="num">3</span>Who can do what</h2>
+<table>
+  <thead><tr><th style="width:21%">Role</th><th style="width:43%">Can</th><th>Can't</th></tr></thead>
+  <tbody>
+    <tr><td>Platform admin<br><span style="font-weight:400;color:var(--muted)">SecureStore's own staff</span></td>
+      <td>Onboard organisations and banks; add or recover an organisation's admin; see across organisations; lift a bank's hold by court order.</td>
+      <td>Run an organisation's daily work, such as recording or approving deposits.</td></tr>
+    <tr><td>Organisation admin<br><span style="font-weight:400;color:var(--muted)">the warehouse operator</span></td>
+      <td>Set up warehouses, goods types, quality grades, fees, the payment account and prices; add managers; approve deposits and withdrawals; approve banks at their warehouses; see reports.</td>
+      <td>Approve something they recorded or confirmed payment for themselves; see other organisations.</td></tr>
+    <tr><td>Warehouse manager</td>
+      <td>Register depositors; record deposits; hand goods out; act for a depositor, but only with that depositor's own code.</td>
+      <td>Approve deposits or withdrawals; work outside the warehouses they're assigned to.</td></tr>
+    <tr><td>Warehouse desk</td>
+      <td>A shared sign-in at the warehouse. Each manager picks their name and enters their own PIN. It lasts one 10-hour shift.</td>
+      <td>Be used without a manager's PIN; outlast the shift.</td></tr>
+    <tr><td>Depositor</td>
+      <td>See their receipts and goods; take goods out; sell; pledge to a bank; ask a bank to release goods.</td>
+      <td>See anyone else's goods or records.</td></tr>
+    <tr><td>Bank</td>
+      <td>Accept or decline pledges; hold goods; approve releases. Only at warehouses where it has been approved.</td>
+      <td>See goods that aren't pledged to it.</td></tr>
+  </tbody>
+</table>
+<p class="note">One person can hold several roles, for example manager and admin. They choose which one they're acting as, and can never act beyond the roles they actually hold.</p>
+
+<h2 class="page-break"><span class="num">4</span>How it's kept safe</h2>
+<div class="cols">
+  <div>
+    <h3>Passwords</h3>
+    <ul>
+      <li>Stored scrambled (hashed), so they're never visible to anyone, admins included.</li>
+      <li>New people get an email link to set their own password. The link lasts 3 days; a reset link lasts 30 minutes. Each works once.</li>
+      <li>At least 8 characters, with a capital letter, a small letter and a number.</li>
+      <li>The owner gets an email when their password, PIN, two-step setting or contact email changes.</li>
+    </ul>
+    <h3>Signing in</h3>
+    <ul>
+      <li>Repeated attempts are blocked: 10 per account every 15 minutes, and 30 per internet address every 5 minutes.</li>
+      <li>A wrong password and an unknown email get the same answer, so nobody can find out who has an account.</li>
+      <li>Each sign-in is a session recorded on the server, and signing out ends it at once.</li>
+      <li>Idle sessions end after 15 minutes for staff and banks, and 30 for depositors. No session lasts more than 24 hours.</li>
+      <li>Sessions end immediately when:
+        <ul>
+          <li>a password is changed or reset;</li>
+          <li>an account is disabled;</li>
+          <li>an organisation is suspended or a bank removed;</li>
+          <li>the desk's password or staff list changes.</li>
+        </ul>
+      </li>
+    </ul>
+  </div>
+  <div>
+    <h3>Approvals and codes</h3>
+    <ul>
+      <li><strong>Two people for key steps:</strong> whoever recorded a deposit or confirmed a payment can't approve it.</li>
+      <li><strong>One-time codes:</strong> sensitive steps need a 6-digit code sent by email, and by text for depositors.
+        <ul>
+          <li>A code lasts 10 minutes and works once.</li>
+          <li>It only works for the exact action it was sent for, such as "take 2 tonnes from this receipt".</li>
+        </ul>
+      </li>
+      <li>A manager acting for a depositor needs the depositor's own code.</li>
+      <li>After 5 wrong tries, the PIN locks for 15 minutes, then 1 hour, then 24 hours.</li>
+    </ul>
+    <h3>Data</h3>
+    <ul>
+      <li>Every request is checked against the person's organisation, and managers against their warehouses.</li>
+      <li>ID numbers (NIN, BVN) and bank account numbers are hidden on everyday screens. Showing them in full is recorded.</li>
+      <li>A document is only shown to people who can see the record it belongs to.</li>
+      <li>Every movement of goods goes through the ledger. Two people can't act on the same goods at once, and a request sent twice is only carried out once.</li>
+      <li>Error messages never reveal internal details. Each one has a reference number that support can look up.</li>
+      <li>Only our own website can call the backend. Standard browser protections are switched on, and every function has a limit on how often it can be used.</li>
+    </ul>
+  </div>
+</div>
+
+<h2 class="page-break"><span class="num">5</span>Can someone tamper with sign-in?</h2>
+<p>These are the usual ways people try to get in where they shouldn't, and what stops each one. The automatic tests try most of them.</p>
+<table>
+  <thead><tr><th style="width:38%">What if someone…</th><th>What stops it</th></tr></thead>
+  <tbody>
+    <tr><td>tries to guess a password?</td><td>The attempt limits, strong passwords, and answers that don't say whether the account exists.</td></tr>
+    <tr><td>edits their sign-in pass to become an admin, or to see another organisation?</td><td>The pass is digitally signed with a secret only the server knows, always by the same method. Any change breaks the signature, and the pass is refused.</td></tr>
+    <tr><td>keeps using a pass after signing out, or uses a stolen old one?</td><td>The server checks the session on every request. An ended session is refused at once.</td></tr>
+    <tr><td>claims a role they don't have?</td><td>Switching role can only narrow down to roles the person already holds.</td></tr>
+    <tr><td>signs in as a depositor they registered?</td><td>Nobody is ever shown another person's password: depositors set their own. Acting for them needs their own code.<br><span style="color:var(--muted)">One deliberate exception: the admin sees the shared desk sign-in's first password once, and the desk must change it at its first sign-in.</span></td></tr>
+    <tr><td>resets someone else's password?</td><td>The link only goes to the account's own email. It lasts 30 minutes and works once. Using it ends every session, and the owner is told.</td></tr>
+    <tr><td>pretends to be another manager at the desk?</td><td>Each manager enters their own PIN. The desk session ends with the shift, or when the staff list changes.</td></tr>
+    <tr><td>approves their own work?</td><td>The two-person rule refuses it.</td></tr>
+    <tr><td>floods the system with requests?</td><td>There are limits on every function, per internet address and per account.</td></tr>
+    <tr><td>sends people to a fake site after they sign in?</td><td>After sign-in, the website only sends people to pages on our own site.</td></tr>
+  </tbody>
+</table>
+<div class="note"><strong>Recommended next, not built yet</strong> (section 7):
+  <ul style="margin:3pt 0 0">
+    <li>a second sign-in step (an emailed code) for admins and banks;</li>
+    <li>a check of the new address, and an undo link, when someone's contact email changes;</li>
+    <li>error tracking, so problems are spotted before users report them.</li>
+  </ul>
+</div>
+
+<h2 class="page-break"><span class="num">6</span>What we need to go live</h2>
+<p>The code for each of these is ready unless marked. Most of what remains is setting up accounts and services.</p>
+<table>
+  <thead><tr><th style="width:17%">Area</th><th style="width:57%">What's needed, and why</th><th>Status</th></tr></thead>
+  <tbody>
+    <tr><td>Hosting</td><td>
+      <ul>
+        <li>Run the backend on a cloud host as a container: a sealed, ready-to-run package of the app, which is already built.</li>
+        <li>Serve it only over HTTPS.</li>
+        <li>One copy is enough to start. Before running several, move the scheduled jobs (expiring old requests, nightly clean-up) to a single copy.</li>
+      </ul>
+    </td><td><span class="tag ready">Code ready</span><br><span class="tag todo">Set up host</span></td></tr>
+    <tr><td>Releases</td><td>
+      <ul>
+        <li>Every change passes automatic checks: the tests, a security scan of the libraries we use, and a build of the package.</li>
+        <li>Each release updates the database once, then starts the new version.</li>
+      </ul>
+    </td><td><span class="tag ready">Checks ready</span><br><span class="tag todo">Connect deploys</span></td></tr>
+    <tr><td>Database</td><td>
+      <ul>
+        <li>A separate production database, not the one used for development.</li>
+        <li>Turn on point-in-time restore, and practise a restore once.</li>
+        <li>Give database updates a direct connection.</li>
+        <li>Put a time limit on slow queries.</li>
+      </ul>
+    </td><td><span class="tag todo">To set up</span></td></tr>
+    <tr><td>Fast store (Redis)</td><td>
+      <ul>
+        <li>Holds the email queue, the attempt limits and the protection against double submissions.</li>
+        <li>Use a managed service with encryption, set never to drop data, and to save to disk.</li>
+      </ul>
+    </td><td><span class="tag ready">Code ready</span><br><span class="tag todo">To set up</span></td></tr>
+    <tr><td>Email</td><td>
+      <ul>
+        <li>A service made for app email (for example Postmark, Amazon SES or SendGrid), not a Gmail account.</li>
+        <li>Send from a domain we own, with SPF, DKIM and DMARC records set so mail isn't marked as spam.</li>
+      </ul>
+    </td><td><span class="tag decide">Decide provider</span></td></tr>
+    <tr><td>Text messages</td><td>
+      <ul>
+        <li>Depositors get their codes by text as well as email.</li>
+        <li>Needs a Termii account, an approved sender name ("SecureStore"), and Termii's route for numbers on Do-Not-Disturb.</li>
+      </ul>
+    </td><td><span class="tag ready">Code ready</span><br><span class="tag decide">Confirm Termii</span></td></tr>
+    <tr><td>Documents</td><td>Uploaded files must move to cloud storage, such as Amazon S3. Today they sit on the server's own disk, which is lost when the server is replaced, and can't be shared by several copies.</td><td><span class="tag todo">To build</span></td></tr>
+    <tr><td>Settings and secrets</td><td>
+      <ul>
+        <li>Keep production passwords and keys in the host's secret store, never in files.</li>
+        <li>Create a new, long, random sign-in secret.</li>
+        <li>Replace every key shared during development: the development settings file holds live keys.</li>
+        <li>At startup the backend lists any setting that's missing or unsafe. A few stop it from starting; at go-live, all of them will.</li>
+      </ul>
+    </td><td><span class="tag ready">Check ready</span><br><span class="tag todo">Set values</span></td></tr>
+    <tr><td>Monitoring</td><td>
+      <ul>
+        <li>An uptime check on the health address.</li>
+        <li>Error tracking (for example Sentry) and searchable logs.</li>
+        <li>Alerts on errors, failed emails, failed scheduled jobs and a busy database.</li>
+      </ul>
+    </td><td><span class="tag ready">Health checks</span><br><span class="tag todo">Tracking, alerts</span></td></tr>
+    <tr><td>First admin</td><td>
+      <ul>
+        <li>A safe set-up script that creates the platform and its first admin, who sets their own password from an email link.</li>
+        <li>Demo data never goes into production.</li>
+      </ul>
+    </td><td><span class="tag todo">To build</span></td></tr>
+    <tr><td>Test copy (staging)</td><td>A copy of the live system with one test account per role, where the frontend team runs every journey before launch.</td><td><span class="tag todo">To set up</span></td></tr>
+  </tbody>
+</table>
+<p><strong>Launch day, in order:</strong> freeze changes, rehearse on the test copy, update the database, start the new version, run a short check of every role's main journey, then watch the alerts. If something goes wrong, go back to the previous version. Database updates are written so the previous version still works with them.</p>
+
+<h2><span class="num">7</span>Where we are</h2>
+<div class="cols">
+  <div class="keep">
+    <h3>Done and tested</h3>
+    <ul>
+      <li>Every launch blocker from the September audit:
+        <ul>
+          <li>leaked secrets;</li>
+          <li>one organisation reaching another;</li>
+          <li>goods counted wrongly under pressure;</li>
+          <li>broken journeys.</li>
+        </ul>
+      </li>
+      <li>The backend items from the November review and from the frontend team's plan:
+        <ul>
+          <li>server-side sessions and sign-out;</li>
+          <li>set-password links;</li>
+          <li>attempt limits;</li>
+          <li>codes by text;</li>
+          <li>health checks;</li>
+          <li>the release package and the automatic checks.</li>
+        </ul>
+      </li>
+      <li>189 unit tests and 244 end-to-end checks pass. Once the branch is merged, they run automatically on every change.</li>
+    </ul>
+    <p class="note">The work sits on one branch until it's reviewed and merged. The frontend team's list of changes is <code>docs/fe-handoff-phase-3.md</code>.</p>
+  </div>
+  <div class="keep">
+    <h3>Backend, before launch</h3>
+    <ul>
+      <li>Move documents to cloud storage.</li>
+      <li>The first-admin set-up script.</li>
+      <li>Error tracking and searchable logs.</li>
+      <li>Set up the email service.</li>
+    </ul>
+    <h3>Backend, soon after launch</h3>
+    <ul>
+      <li>A second sign-in step for admins and banks.</li>
+      <li>Safeguards when a contact email changes, and depositors confirming their own contact.</li>
+      <li>Codes for the riskiest admin actions, such as lifting a hold.</li>
+      <li>A fuller security log.</li>
+      <li>Faster reports.</li>
+      <li>A library upgrade (Prisma 7).</li>
+    </ul>
+    <h3>Frontend</h3>
+    <ul>
+      <li>It has adopted the phase 3 changes: set-password links, session and limit messages, the new searches.</li>
+      <li>Still to do, none of it blocking:
+        <ul>
+          <li>double-submit keys on forms;</li>
+          <li>reading the public settings;</li>
+          <li>marking each wrong field;</li>
+          <li>the terms screen, once legal has the text;</li>
+          <li>error tracking, once there's a Sentry account.</li>
+        </ul>
+      </li>
+    </ul>
+  </div>
+</div>
+
+<h2><span class="num">8</span>Decisions we need</h2>
+<table>
+  <thead><tr><th style="width:40%">Question</th><th>Recommendation</th></tr></thead>
+  <tbody>
+    <tr><td>Start production with a fresh database, or keep today's data?</td><td>Fresh, unless real customer data already exists.</td></tr>
+    <tr><td>Which email service, and which sending domain?</td><td>A service made for app email, on a domain SecureStore owns.</td></tr>
+    <tr><td>Termii for text messages?</td><td>Yes, unless there's a preferred provider.</td></tr>
+    <tr><td>A printable receipt (PDF) at launch?</td><td>Yes if possible: people expect a document they can show.</td></tr>
+    <tr><td>Do receipts expire?</td><td>If not, remove "expired" from the screens.</td></tr>
+    <tr><td>Confirm four rules already built:
+      <ul>
+        <li>sign-out works through server sessions;</li>
+        <li>pending pledges are declined when a bank or warehouse link is removed;</li>
+        <li>depositors can't change their own legal name;</li>
+        <li>a late fee doesn't stop goods leaving.</li>
+      </ul>
+    </td><td>Keep them as built.</td></tr>
+  </tbody>
+</table>
+
+<h2><span class="num">9</span>Words used here</h2>
+<dl>
+  <dt>Organisation</dt><dd>A warehouse operator using SecureStore, with its own staff, warehouses and depositors. (In the code: a tenant.)</dd>
+  <dt>Warehouse receipt</dt><dd>The digital record of goods in storage.</dd>
+  <dt>Pledge</dt><dd>A depositor offering a receipt to a bank as security for a loan.</dd>
+  <dt>Lien (bank hold)</dt><dd>The bank's hold on pledged goods. They can't leave until it's released.</dd>
+  <dt>Release</dt><dd>The bank lifting its hold, usually after the loan is repaid.</dd>
+  <dt>One-time code</dt><dd>A 6-digit number, sent by email or text, that confirms one action.</dd>
+  <dt>Transaction PIN</dt><dd>A personal 4–6 digit number for confirming actions.</dd>
+  <dt>Session</dt><dd>One signed-in period, recorded on the server.</dd>
+  <dt>Sign-in pass (token)</dt><dd>The signed digital pass the website shows the backend with each request.</dd>
+  <dt>Database update</dt><dd>A scripted change to how data is stored. In the code: a migration.</dd>
+  <dt>Staging</dt><dd>A copy of the live system, kept for testing.</dd>
+</dl>
+
+</body>
+</html>

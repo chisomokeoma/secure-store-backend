@@ -13,7 +13,7 @@ import { CurrentUser } from '../../common/decorators/user.decorator';
 
 @ApiTags('Admin Activity Logs')
 @ApiBearerAuth()
-@Roles('TENANT_ADMIN', 'GLOBAL_ADMIN')
+@Roles('TENANT_ADMIN')
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('admin/activities')
 export class AdminActivityController {

@@ -8,6 +8,16 @@ import {
   TradeStatus,
 } from '@prisma/client';
 import { ActivityType, RecentActivityDto } from './dto/dashboard.dto';
+import {
+  AccessScope,
+  heldRowScope,
+  ownRowScope,
+  tradeScope,
+} from '../common/access-scope';
+import {
+  DEPOSIT_ROOT,
+  IN_WAREHOUSE_STATUSES,
+} from '../inventory/inventory.types';
 
 @Injectable()
 export class DashboardService {
@@ -61,14 +71,14 @@ export class DashboardService {
         },
       }),
       this.prisma.receipt.aggregate({
-        where: { tenantId, status: { in: ['ACTIVE', 'HELD_LOAN', 'HELD_TRADE'] } },
+        where: { tenantId, status: { in: IN_WAREHOUSE_STATUSES } },
         _sum: { quantity: true },
       }),
       // --- Deltas ---
       this.prisma.receipt.aggregate({
         where: {
           tenantId,
-          status: { in: ['ACTIVE', 'HELD_LOAN', 'HELD_TRADE'] },
+          status: { in: IN_WAREHOUSE_STATUSES },
           createdAt: { gte: twoMonthsAgo },
         },
         _sum: { quantity: true },
@@ -100,48 +110,49 @@ export class DashboardService {
   /**
    * Commodity breakdown for the dashboard chart.
    *
-   * Scoping: when `forClientId` is set (caller is acting as CLIENT), the
-   * breakdown reflects ONLY that client's holdings. Otherwise (admin / WM /
-   * unscoped), the breakdown is tenant-wide. This is the load-bearing fix
-   * for the leak where a new client like Prosper Jaja was seeing other
-   * clients' Maize/Rice totals on his empty dashboard.
+   * Scoping (AccessScope): a client sees only their own holdings, a
+   * warehouse manager their assigned warehouses', and admins the whole
+   * tenant. This is the load-bearing fix for the leak where a new client
+   * was seeing other clients' Maize/Rice totals on an empty dashboard.
    *
    * In-warehouse set: ACTIVE + every HELD_* status (including
    * HELD_WITHDRAWAL, which the old impl was missing — a withdrawal in
    * flight is still inventory the warehouse is holding, just earmarked).
    */
-  async getCommodityBreakdown(tenantId: string, forClientId?: string) {
+  async getCommodityBreakdown(tenantId: string, scope: AccessScope) {
     const breakdown = await this.prisma.receipt.groupBy({
       by: ['commodityId'],
       where: {
         tenantId,
-        ...(forClientId ? { clientId: forClientId } : {}),
-        status: {
-          in: [
-            'ACTIVE',
-            'HELD_WITHDRAWAL',
-            'HELD_LOAN',
-            'HELD_TRADE',
-          ],
-        },
+        ...ownRowScope(scope),
+        status: { in: IN_WAREHOUSE_STATUSES },
       },
       _sum: { quantity: true },
     });
 
     const commodities = await this.prisma.commodity.findMany({
       where: { id: { in: breakdown.map((b) => b.commodityId) } },
+      select: { id: true, name: true, unitOfMeasure: true },
     });
 
-    return breakdown.map((b) => ({
-      name: commodities.find((c) => c.id === b.commodityId)?.name || 'Unknown',
-      quantity: b._sum?.quantity ?? 0,
-    }));
+    // API-08: each row carries its unit; quantities in different units are
+    // never added together.
+    return breakdown.map((b) => {
+      const c = commodities.find((x) => x.id === b.commodityId);
+      return {
+        commodityId: b.commodityId,
+        name: c?.name ?? 'Unknown',
+        quantity: b._sum?.quantity ?? 0,
+        unit: c?.unitOfMeasure ?? null,
+      };
+    });
   }
 
   /**
    * Activity trend chart. Same scoping rule as commodity-breakdown:
    *   CLIENT  → only their own deposits + withdrawals
-   *   admin / WM / unscoped → tenant-wide
+   *   WM      → their assigned warehouses
+   *   admin   → tenant-wide
    *
    * Deposit data filters to root receipts (parentReceiptId: null) so SPLIT
    * internal nodes don't double-count — a withdrawal that splits the parent
@@ -151,7 +162,7 @@ export class DashboardService {
   async getActivityTrend(
     tenantId: string,
     range: '7d' | '1m' | '6m' | '1y',
-    forClientId?: string,
+    scope: AccessScope,
   ) {
     const now = new Date();
     const startDate = new Date();
@@ -174,8 +185,8 @@ export class DashboardService {
       this.prisma.receipt.findMany({
         where: {
           tenantId,
-          ...(forClientId ? { clientId: forClientId } : {}),
-          parentReceiptId: null,
+          ...ownRowScope(scope),
+          ...DEPOSIT_ROOT,
           createdAt: { gte: startDate },
         },
         select: { createdAt: true, quantity: true },
@@ -183,7 +194,7 @@ export class DashboardService {
       this.prisma.withdrawal.findMany({
         where: {
           tenantId,
-          ...(forClientId ? { clientId: forClientId } : {}),
+          ...heldRowScope(scope),
           createdAt: { gte: startDate },
         },
         select: { createdAt: true, quantity: true },
@@ -206,7 +217,7 @@ export class DashboardService {
     withdrawals.forEach((w) => {
       const date = w.createdAt.toISOString().split('T')[0];
       const entry = dataMap.get(date) || { deposits: 0, withdrawals: 0 };
-      entry.withdrawals += w.quantity;
+      entry.withdrawals += Number(w.quantity);
       dataMap.set(date, entry);
     });
 
@@ -220,22 +231,22 @@ export class DashboardService {
   }
 
   /**
-   * Recent activities feed. Same scoping: CLIENT sees only their own;
-   * everyone else sees tenant-wide. Trades match on either sellerId OR
+   * Recent activities feed. Same scoping: CLIENT sees only their own, a
+   * WM their warehouses', admins the tenant. Trades match on either sellerId OR
    * buyerId so a client sees trades they're a party to in either role.
    * Receipts filter to root deposits so SPLIT internal nodes don't show
    * up as fresh activity to the user.
    */
   async getRecentActivities(
     tenantId: string,
-    forClientId?: string,
+    scope: AccessScope,
   ): Promise<RecentActivityDto[]> {
     const [receipts, withdrawals, loans, trades] = await Promise.all([
       this.prisma.receipt.findMany({
         where: {
           tenantId,
-          ...(forClientId ? { clientId: forClientId } : {}),
-          parentReceiptId: null,
+          ...ownRowScope(scope),
+          ...DEPOSIT_ROOT,
         },
         take: 5,
         orderBy: { createdAt: 'desc' },
@@ -244,7 +255,7 @@ export class DashboardService {
       this.prisma.withdrawal.findMany({
         where: {
           tenantId,
-          ...(forClientId ? { clientId: forClientId } : {}),
+          ...heldRowScope(scope),
         },
         take: 5,
         orderBy: { createdAt: 'desc' },
@@ -253,7 +264,7 @@ export class DashboardService {
       this.prisma.loan.findMany({
         where: {
           tenantId,
-          ...(forClientId ? { clientId: forClientId } : {}),
+          ...heldRowScope(scope),
         },
         take: 5,
         orderBy: { createdAt: 'desc' },
@@ -263,9 +274,7 @@ export class DashboardService {
           tenantId,
           // Trades have two parties — sellerId and buyerId. A client sees
           // trades they're either side of.
-          ...(forClientId
-            ? { OR: [{ sellerId: forClientId }, { buyerId: forClientId }] }
-            : {}),
+          ...tradeScope(scope),
         },
         take: 5,
         orderBy: { createdAt: 'desc' },
@@ -341,7 +350,7 @@ export class DashboardService {
         where: {
           tenantId,
           clientId,
-          status: { in: ['ACTIVE', 'HELD_LOAN', 'HELD_TRADE'] },
+          status: { in: IN_WAREHOUSE_STATUSES },
         },
         _sum: { quantity: true },
       }),
@@ -365,7 +374,7 @@ export class DashboardService {
       summary: {
         totalStock: stock._sum?.quantity ?? 0,
         activeLoansCount: loans.length,
-        totalLoanAmount: loans.reduce((sum, l) => sum + l.amount, 0),
+        totalLoanAmount: loans.reduce((sum, l) => sum + Number(l.amount), 0),
       },
       recentReceipts: activities.map((r) => ({
         id: r.id,
@@ -390,7 +399,7 @@ export class DashboardService {
         where: {
           tenantId,
           commodityId,
-          status: { in: ['ACTIVE', 'HELD_LOAN', 'HELD_TRADE'] },
+          status: { in: IN_WAREHOUSE_STATUSES },
         },
         _sum: { quantity: true },
       }),
@@ -399,7 +408,7 @@ export class DashboardService {
         where: {
           tenantId,
           commodityId,
-          status: { in: ['ACTIVE', 'HELD_LOAN', 'HELD_TRADE'] },
+          status: { in: IN_WAREHOUSE_STATUSES },
         },
         _sum: { quantity: true },
       }),

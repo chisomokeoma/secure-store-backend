@@ -18,11 +18,13 @@ import {
 } from '@nestjs/swagger';
 import { JwtAuthGuard } from '../auth/jwt.guard';
 import { RolesGuard } from '../auth/roles.guard';
+import { CurrentUser } from '../common/decorators/user.decorator';
 import { Roles } from '../auth/roles.decorator';
 import { AdminTenantsService } from './admin-tenants.service';
 import {
   CreateTenantDto,
   SuspendTenantDto,
+  TenantFirstAdminDto,
 } from './dto/admin-tenants.dto';
 
 /**
@@ -63,8 +65,12 @@ export class AdminTenantsController {
     summary:
       "Create a tenant AND its first TENANT_ADMIN in one atomic step. Slug is derived from name when omitted. Response includes one-time credentials for the hand-off screen; welcome email is also delivered to the admin's real inbox.",
   })
-  createTenant(@Body() dto: CreateTenantDto) {
-    return this.service.createTenant(dto);
+  createTenant(
+    @CurrentUser('tenantId') tenantId: string,
+    @CurrentUser('id') callerId: string,
+    @Body() dto: CreateTenantDto,
+  ) {
+    return this.service.createTenant(dto, tenantId, callerId);
   }
 
   @Get(':id')
@@ -86,17 +92,35 @@ export class AdminTenantsController {
   @ApiParam({ name: 'id' })
   suspendTenant(
     @Param('id') id: string,
+    @CurrentUser('id') callerId: string,
     @Body() dto: SuspendTenantDto,
   ) {
-    return this.service.suspendTenant(id, dto);
+    return this.service.suspendTenant(id, dto, callerId);
   }
 
   @Post(':id/reactivate')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Reactivate a suspended tenant. Idempotent.' })
   @ApiParam({ name: 'id' })
-  reactivateTenant(@Param('id') id: string) {
-    return this.service.reactivateTenant(id);
+  reactivateTenant(
+    @Param('id') id: string,
+    @CurrentUser('id') callerId: string,
+  ) {
+    return this.service.reactivateTenant(id, callerId);
+  }
+
+  @Post(':id/admins')
+  @ApiOperation({
+    summary:
+      "Add another tenant admin (FLOW-09): for an organisation whose only admin left or whose first admin's email was wrong. Same as the first admin at onboarding: a sign-in email is issued, and the temporary password is emailed to `email` and returned once. Audited.",
+  })
+  @ApiParam({ name: 'id' })
+  addTenantAdmin(
+    @Param('id') id: string,
+    @CurrentUser('id') callerId: string,
+    @Body() dto: TenantFirstAdminDto,
+  ) {
+    return this.service.addTenantAdmin(id, dto, callerId);
   }
 
   @Get(':id/managers')

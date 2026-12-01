@@ -1,14 +1,15 @@
-# Local infra for the backend. Currently just Redis (the BullMQ queue backing
-# the email pipeline). Postgres lives on Neon for both dev and prod, so it's
-# intentionally NOT in here.
+# Local infra for the backend: Redis (the email queue, rate limits and
+# idempotency keys), and, with `--profile local`, Postgres and Mailpit for a
+# fully local setup.
 #
 # Usage:
-#   docker compose up -d     # starts Redis in the background
+#   docker compose up -d                  # starts Redis in the background
+#   docker compose --profile local up -d  # also Postgres and Mailpit
 #   docker compose down      # stops + removes containers
 #   docker compose logs -f   # tails logs from any running services
 #
 # Connection string the app reads:
-#   REDIS_URL=redis://localhost:6379
+#   REDIS_URL=redis://localhost:6390
 #
 # Data is persisted to the named volume `redis-data` so restarts don't lose
 # in-flight queue state. To wipe the queue clean: docker compose down -v
@@ -36,5 +37,39 @@ services:
       timeout: 3s
       retries: 5
 
+  # ── Optional, for a fully local setup (`docker compose --profile local
+  # up -d`). Plain `docker compose up -d` still starts only Redis.
+
+  # Postgres for local work and throwaway test runs. Matches DATABASE_URL in
+  # .env.example.
+  postgres:
+    image: postgres:16-alpine
+    container_name: securestore-postgres
+    profiles: ["local"]
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: securestore
+    ports:
+      - "55432:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # Catches every outgoing email so one-time codes and links can be read at
+  # http://localhost:8025. Point SMTP_HOST=localhost, SMTP_PORT=1025.
+  mailpit:
+    image: axllent/mailpit:latest
+    container_name: securestore-mailpit
+    profiles: ["local"]
+    ports:
+      - "1025:1025"
+      - "8025:8025"
+
 volumes:
   redis-data:
+  postgres-data:

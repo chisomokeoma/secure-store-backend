@@ -1,5 +1,6 @@
 import {
   BadRequestException,
+  ForbiddenException,
   Injectable,
   Logger,
   UnauthorizedException,
@@ -7,17 +8,21 @@ import {
 import { JwtService } from '@nestjs/jwt';
 import * as bcrypt from 'bcrypt';
 import { PrismaService } from '../prisma/prisma.service';
+import { SecurityService } from '../security/security.service';
+import { ACCESS_TOKEN_TYP, warehouseStepTokenSecret } from './token-config';
+import { SessionsService } from '../sessions/sessions.service';
+import { passwordMatches } from './password-check';
+import { assertStrongPassword } from '../common/password-policy';
 
-// JWT typ claims for the intermediate tokens. Each intermediate token is
-// only valid for the specific endpoint it gates — we enforce this by
-// checking the `typ` claim before honoring the token. Reuses the existing
-// JwtService config (same secret as the main login flow).
+// JWT typ claims for the intermediate (step) tokens. Each step token is only
+// valid for the specific endpoint it gates — we enforce this by checking the
+// `typ` claim before honoring the token. Step tokens are signed with their
+// own secret (see token-config.ts), so they can never authenticate an API
+// call as an access token.
 const TYP_CHANGE_PWD = 'wh-change-password';
 const TYP_SELECT_MGR = 'wh-select-manager';
-const TYP_ACCESS = 'access';
 
 const INTERMEDIATE_TTL = '10m';
-const ACCESS_TTL = '24h';
 
 const BCRYPT_ROUNDS = 10;
 
@@ -28,6 +33,8 @@ export class WarehouseAuthService {
   constructor(
     private prisma: PrismaService,
     private jwt: JwtService,
+    private security: SecurityService,
+    private sessions: SessionsService,
   ) {}
 
   // ── Step 1: warehouse-login ─────────────────────────────────────────────
@@ -59,6 +66,7 @@ export class WarehouseAuthService {
         code: true,
         tenantId: true,
         passwordHash: true,
+        passwordSetAt: true,
         mustChangePassword: true,
         status: true,
       },
@@ -67,19 +75,27 @@ export class WarehouseAuthService {
     const fail = () => {
       throw new UnauthorizedException('Invalid warehouse credentials.');
     };
-    if (!wh || !wh.passwordHash) fail();
+    // The password first, at the same cost whether or not the desk exists
+    // (B-33): only then may the answer say the warehouse is inactive.
+    if (!(await passwordMatches(password, wh?.passwordHash)) || !wh) fail();
     if (wh!.status !== 'ACTIVE') {
       throw new UnauthorizedException(
         'This warehouse is not active. Contact a tenant administrator.',
       );
     }
-    const ok = await bcrypt.compare(password, wh!.passwordHash!);
-    if (!ok) fail();
+    await this.assertTenantNotSuspended(wh!.tenantId);
 
     if (wh!.mustChangePassword) {
+      // `pwdAt` makes the token single-use (AZ-05): the change moves
+      // passwordSetAt on, so the same token can't change it again.
       const changeToken = this.jwt.sign(
-        { typ: TYP_CHANGE_PWD, warehouseId: wh!.id, tenantId: wh!.tenantId },
-        { expiresIn: INTERMEDIATE_TTL },
+        {
+          typ: TYP_CHANGE_PWD,
+          warehouseId: wh!.id,
+          tenantId: wh!.tenantId,
+          pwdAt: wh!.passwordSetAt?.getTime() ?? null,
+        },
+        { secret: warehouseStepTokenSecret(), expiresIn: INTERMEDIATE_TTL },
       );
       return {
         mustChangePassword: true,
@@ -98,19 +114,31 @@ export class WarehouseAuthService {
   // ── Step 1b: change-password (when forced) ──────────────────────────────
   async changeWarehousePassword(changeToken: string, newPassword: string) {
     const payload = this.verifyTyp(changeToken, TYP_CHANGE_PWD);
-    if (!this.isStrongPassword(newPassword)) {
-      throw new BadRequestException(
-        'Password must be at least 8 characters with at least one uppercase letter, one lowercase letter, and one digit.',
-      );
-    }
+    assertStrongPassword(newPassword);
+    await this.assertTenantNotSuspended(payload.tenantId);
     const hash = await bcrypt.hash(newPassword, BCRYPT_ROUNDS);
-    const updated = await this.prisma.warehouse.update({
-      where: { id: payload.warehouseId },
+    // Only the password the token was issued against can be changed with
+    // it, and only while a change is due: a reused token finds nothing.
+    const changed = await this.prisma.warehouse.updateMany({
+      where: {
+        id: payload.warehouseId,
+        mustChangePassword: true,
+        passwordSetAt:
+          typeof payload.pwdAt === 'number' ? new Date(payload.pwdAt) : null,
+      },
       data: {
         passwordHash: hash,
         passwordSetAt: new Date(),
         mustChangePassword: false,
       },
+    });
+    if (changed.count === 0) {
+      throw new UnauthorizedException(
+        'This password change was already made. Sign in again.',
+      );
+    }
+    const updated = await this.prisma.warehouse.findUniqueOrThrow({
+      where: { id: payload.warehouseId },
       select: { id: true, name: true, code: true, tenantId: true },
     });
     return this.selectStepResponse(
@@ -122,11 +150,21 @@ export class WarehouseAuthService {
   }
 
   // ── Step 2: select-manager → full JWT ───────────────────────────────────
-  async selectManager(selectToken: string, managerUserId: string) {
+  async selectManager(
+    selectToken: string,
+    managerUserId: string,
+    pin?: string,
+    client: { ipAddress?: string; userAgent?: string } = {},
+  ) {
     const payload = this.verifyTyp(selectToken, TYP_SELECT_MGR);
-    // The chosen manager must be (a) a real user with the WAREHOUSE_MANAGER
-    // role and (b) currently assigned to the warehouse they're identifying
-    // themselves at. Either check failing → generic 401 (don't leak which).
+    await this.assertTenantNotSuspended(payload.tenantId);
+    // The chosen manager must be (a) a real, active user with the
+    // WAREHOUSE_MANAGER role, (b) currently assigned to the warehouse they're
+    // identifying themselves at, and (c) a member of that warehouse's tenant.
+    // (c) matters because the token below carries the manager's own tenant:
+    // without it, an assignment row pointing at another tenant's manager
+    // would hand out a session inside that other tenant. Any check failing →
+    // generic 401 (don't leak which).
     const assignment = await this.prisma.warehouseManagerAssignment.findFirst({
       where: {
         tenantId: payload.tenantId,
@@ -134,6 +172,7 @@ export class WarehouseAuthService {
         managerId: managerUserId,
         unassignedAt: null,
         manager: {
+          tenantId: payload.tenantId,
           status: 'ACTIVE',
           roles: { some: { role: { name: 'WAREHOUSE_MANAGER' } } },
         },
@@ -149,6 +188,9 @@ export class WarehouseAuthService {
         'You are not currently assigned to this warehouse.',
       );
     }
+    // Picking a name isn't proof of who you are: the manager's own PIN is
+    // (AZ-05, decision D-12). Wrong PINs lock it after five tries.
+    await this.security.verifyPersonalPin(managerUserId, pin);
     const manager = assignment.manager;
     const roles = manager.roles.map((ur) => ur.role.name);
 
@@ -156,20 +198,38 @@ export class WarehouseAuthService {
     // code can tell this session was warehouse-mediated (vs a personal-account
     // login). `sub` is the manager so every CurrentUser('id') in the codebase
     // continues to resolve to the specific human — audit chain intact.
+    // A desk session lasts one shift, and ends early if the desk's
+    // password or roster changes (AUTH-01, decision D-18).
+    const session = await this.sessions.start({
+      userId: manager.id,
+      roles,
+      kind: 'DESK',
+      warehouseId: payload.warehouseId,
+      ...client,
+    });
     const accessToken = this.jwt.sign(
       {
-        typ: TYP_ACCESS,
+        typ: ACCESS_TOKEN_TYP,
         sub: manager.id,
+        sid: session.id,
         email: manager.email,
         roles,
         tenantId: manager.tenantId,
         warehouseId: payload.warehouseId,
       },
-      { expiresIn: ACCESS_TTL },
+      { expiresIn: session.expiresInSeconds },
     );
+    await this.prisma.user.update({
+      where: { id: manager.id },
+      data: { lastLoginAt: new Date() },
+    });
 
     return {
       access_token: accessToken,
+      session: {
+        expiresAt: session.expiresAt,
+        idleTimeoutSeconds: session.idleTimeoutSeconds,
+      },
       user: {
         id: manager.id,
         email: manager.email,
@@ -201,6 +261,7 @@ export class WarehouseAuthService {
         tenantId,
         unassignedAt: null,
         manager: {
+          tenantId,
           status: 'ACTIVE',
           roles: { some: { role: { name: 'WAREHOUSE_MANAGER' } } },
         },
@@ -221,7 +282,7 @@ export class WarehouseAuthService {
 
     const selectToken = this.jwt.sign(
       { typ: TYP_SELECT_MGR, warehouseId, tenantId },
-      { expiresIn: INTERMEDIATE_TTL },
+      { secret: warehouseStepTokenSecret(), expiresIn: INTERMEDIATE_TTL },
     );
 
     return {
@@ -242,13 +303,33 @@ export class WarehouseAuthService {
    * endpoint that consumed it. A change-token submitted to /select-manager
    * (or vice-versa) is rejected. Expiry is enforced automatically by JwtService.
    */
+  /**
+   * AZ-06: a suspended external tenant's staff can't sign in at the desk
+   * either, the same rule (and 403, AUTH-02) as /auth/login.
+   */
+  private async assertTenantNotSuspended(tenantId: string) {
+    const tenant = await this.prisma.tenant.findUnique({
+      where: { id: tenantId },
+      select: { type: true, status: true },
+    });
+    if (tenant?.type === 'EXTERNAL' && tenant.status === 'SUSPENDED') {
+      throw new ForbiddenException({
+        code: 'TENANT_SUSPENDED',
+        message:
+          'Your organisation is currently suspended. Please contact your platform administrator.',
+      });
+    }
+  }
+
   private verifyTyp(
     token: string,
     expected: string,
-  ): { warehouseId: string; tenantId: string } {
+  ): { warehouseId: string; tenantId: string; pwdAt?: number | null } {
     let payload: any;
     try {
-      payload = this.jwt.verify(token);
+      payload = this.jwt.verify(token, {
+        secret: warehouseStepTokenSecret(),
+      });
     } catch (err: any) {
       this.log.warn(`warehouse-auth token verify failed: ${err?.message ?? err}`);
       throw new UnauthorizedException('Token is invalid or has expired.');
@@ -259,10 +340,10 @@ export class WarehouseAuthService {
     if (!payload.warehouseId || !payload.tenantId) {
       throw new UnauthorizedException('Token is missing required claims.');
     }
-    return { warehouseId: payload.warehouseId, tenantId: payload.tenantId };
-  }
-
-  private isStrongPassword(p: string): boolean {
-    return /^(?=.*[a-z])(?=.*[A-Z])(?=.*\d).{8,}$/.test(p);
+    return {
+      warehouseId: payload.warehouseId,
+      tenantId: payload.tenantId,
+      pwdAt: payload.pwdAt,
+    };
   }
 }

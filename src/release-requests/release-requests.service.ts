@@ -8,7 +8,10 @@ import {
 import { randomUUID } from 'node:crypto';
 import { Prisma, ReleaseRequestStatus } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { contains, pageParams, searchWords } from '../common/pagination';
 import { InventoryLedgerService } from '../inventory/inventory-ledger.service';
+import { lockRows, withTransition } from '../inventory/inventory.tx';
+import { assertQuantityForUnit, D } from '../inventory/inventory.types';
 import { NotificationsService } from '../notifications/notifications.service';
 import { SecurityService } from '../security/security.service';
 import {
@@ -16,6 +19,7 @@ import {
   CreateReleaseRequestDto,
   RejectReleaseRequestDto,
 } from './dto/release-requests.dto';
+import { assertFinancierOrgUsable } from '../financier/financier-org-status';
 
 /**
  * Release-request lifecycle. Client submits multi-line requests to lift
@@ -36,10 +40,10 @@ import {
  *   Validation happens for ALL lines up-front. If any single line's
  *   quantity exceeds its lien's remaining, or the lien is not ACTIVE/
  *   PARTIALLY_RELEASED, or targets a different financier — the whole
- *   request 400s and NOTHING mutates. Only after all lines validate do
- *   we start ledger operations. If a ledger op fails mid-loop the
- *   idempotency keys make the next retry pick up cleanly; the request
- *   stays PENDING until all lines succeed.
+ *   request 400s and NOTHING mutates. Approval is one transaction: the
+ *   request status, every ledger step and every lien update commit
+ *   together or not at all, so a failure leaves the request PENDING and
+ *   the liens untouched, and a retry starts from the real state.
  *
  * Concurrency:
  *   Two release requests targeting overlapping volume can race. Each
@@ -56,7 +60,10 @@ export class ReleaseRequestsService {
     private readonly security: SecurityService,
   ) {}
 
-  private async requireFinancierOrg(userId: string) {
+  private async requireFinancierOrg(
+    userId: string,
+    opts: { allowSuspended?: boolean } = {},
+  ) {
     const user = await this.prisma.user.findUnique({
       where: { id: userId },
       select: {
@@ -72,12 +79,7 @@ export class ReleaseRequestsService {
         'This account is not associated with a FinancierOrg',
       );
     }
-    if (user.financierOrg.status === 'SUSPENDED') {
-      throw new ForbiddenException({
-        code: 'FINANCIER_ORG_SUSPENDED',
-        message: 'Your organisation is currently suspended.',
-      });
-    }
+    assertFinancierOrgUsable(user.financierOrg, opts);
     return { financierOrg: user.financierOrg, tenantId: user.tenantId };
   }
 
@@ -97,6 +99,14 @@ export class ReleaseRequestsService {
 
     // Load all target liens in one query — cheap even for 20-line requests.
     const lienIds = dto.lines.map((l) => l.lienId);
+    // One line per lien: approval releases each lien once, and duplicate
+    // lines would each pass the per-line check below on their own.
+    if (new Set(lienIds).size !== lienIds.length) {
+      throw new BadRequestException({
+        code: 'DUPLICATE_LIEN_LINES',
+        message: 'Each lien can appear only once in a release request.',
+      });
+    }
     const liens = await this.prisma.lien.findMany({
       where: { id: { in: lienIds } },
       select: {
@@ -168,6 +178,7 @@ export class ReleaseRequestsService {
           lienId: line.lienId,
         });
       }
+      assertQuantityForUnit(qty, lien.receipt.commodity.unitOfMeasure);
       const pendingForLien =
         pendingPerLien.get(line.lienId) ?? new Prisma.Decimal(0);
       const availableForRelease =
@@ -272,13 +283,14 @@ export class ReleaseRequestsService {
         message: `Cannot cancel a request in status ${req.status}`,
       });
     }
-    await this.prisma.releaseRequest.update({
-      where: { id: req.id },
+    const moved = await this.prisma.releaseRequest.updateMany({
+      where: { id: req.id, status: ReleaseRequestStatus.PENDING },
       data: {
         status: ReleaseRequestStatus.CANCELLED,
         decidedAt: new Date(),
       },
     });
+    if (moved.count === 0) throw this.notPendingConflict();
     // No ledger unwind — cancelling doesn't change encumbrance because
     // release requests never held any volume; they were only signals.
     // The lien remains fully in force.
@@ -295,19 +307,32 @@ export class ReleaseRequestsService {
       status?: string;
       page?: string;
       limit?: string;
+      search?: string;
     },
   ) {
-    const { financierOrg } = await this.requireFinancierOrg(callerUserId);
-    const page = Math.max(1, parseInt(query.page || '1', 10));
-    const limit = Math.min(100, Math.max(1, parseInt(query.limit || '20', 10)));
+    const { financierOrg } = await this.requireFinancierOrg(callerUserId, {
+      allowSuspended: true,
+    });
+    const { page, limit, skip } = pageParams(query.page, query.limit);
 
     const where: any = { financierOrgId: financierOrg.id };
     if (query.status) where.status = query.status;
+    // Every word must match the client or a receipt on the request (R-17).
+    const words = searchWords(query.search);
+    if (words.length) {
+      where.AND = words.map((w) => ({
+        OR: [
+          { client: { firstName: contains(w) } },
+          { client: { lastName: contains(w) } },
+          { lines: { some: { receipt: { receiptNumber: contains(w) } } } },
+        ],
+      }));
+    }
 
     const [rows, total] = await Promise.all([
       this.prisma.releaseRequest.findMany({
         where,
-        skip: (page - 1) * limit,
+        skip,
         take: limit,
         orderBy: [{ status: 'asc' }, { createdAt: 'desc' }],
         include: this.requestInclude,
@@ -328,7 +353,9 @@ export class ReleaseRequestsService {
     callerUserId: string,
     requestId: string,
   ) {
-    const { financierOrg } = await this.requireFinancierOrg(callerUserId);
+    const { financierOrg } = await this.requireFinancierOrg(callerUserId, {
+      allowSuspended: true,
+    });
     const req = await this.prisma.releaseRequest.findFirst({
       where: { id: requestId, financierOrgId: financierOrg.id },
       include: this.requestInclude,
@@ -341,26 +368,27 @@ export class ReleaseRequestsService {
    * Approve a release request. All-or-nothing — validates every line
    * before ANY ledger operation runs, then processes each line in turn.
    *
-   * Per-line ledger operation is chosen by comparing line.quantity to
-   * the lien's remainingQuantity at THAT moment (re-loaded fresh):
+   * Everything happens in one transaction: the request moves PENDING →
+   * APPROVED only if still PENDING, its liens are locked (in id order), and
+   * for each lien the lines are summed and compared with what the lien's
+   * held leaf actually contains:
    *   - equal  → ledger.release()          (full release)
    *   - less   → ledger.releasePartial()   (split HELD_LIEN into ACTIVE + smaller HELD_LIEN)
    *
-   * After each line, the Lien row updates:
-   *   - remainingQuantity -= line.quantity
-   *   - status: RELEASED if remaining = 0, else PARTIALLY_RELEASED
-   *   - receiptId: on partial release, points at the new smaller HELD_LIEN
+   * The Lien row then takes its numbers from the leaf the ledger leaves
+   * behind (0 and RELEASED, or the smaller leaf and PARTIALLY_RELEASED), so
+   * the lien can never record less than the goods still held.
    *
-   * OTP consumed FIRST (wrong OTP = zero mutations). Idempotency keys
-   * on ledger ops make crash-mid-loop recovery safe: re-invoking the
-   * approve call after a crash replays what completed and finishes the rest.
+   * OTP consumed FIRST (wrong OTP = zero mutations).
    */
   async approveReleaseRequest(
     callerUserId: string,
     requestId: string,
     dto: ApproveReleaseRequestDto,
   ) {
-    const { financierOrg } = await this.requireFinancierOrg(callerUserId);
+    const { financierOrg } = await this.requireFinancierOrg(callerUserId, {
+      allowSuspended: true,
+    });
     const req = await this.prisma.releaseRequest.findFirst({
       where: { id: requestId, financierOrgId: financierOrg.id },
       include: {
@@ -403,66 +431,72 @@ export class ReleaseRequestsService {
         throw new BadRequestException({
           code: 'QUANTITY_EXCEEDS_LIEN',
           message: `Lien ${line.lien.id} has ${line.lien.remainingQuantity.toString()} remaining; requested ${line.quantity.toString()}`,
+          lienId: line.lien.id,
+          available: line.lien.remainingQuantity.toString(),
         });
       }
     }
 
-    // OTP gate. Consumed BEFORE any state change so wrong-OTP burns nothing.
-    await this.security.consumeOtp({
+    // OTP gate: a code requested for this release request (AZ-09). It is
+    // spent inside the approval transaction, so a refused approval leaves
+    // it usable.
+    const otp = await this.security.verifyOtp({
       userId: callerUserId,
       code: dto.otp,
       purpose: 'RELEASE_APPROVE',
+      resourceId: req.id,
+      requireResource: true,
     });
 
-    // Process each line. Ledger ops idempotent by key so crash-mid-loop
-    // is recoverable via retry.
+    // Release volume per lien. Requests created now have one line per
+    // lien; summing also handles older requests that repeat a lien.
+    const perLien = new Map<string, Prisma.Decimal>();
     for (const line of req.lines) {
-      const isFullRelease = line.quantity.eq(line.lien.remainingQuantity);
-      if (isFullRelease) {
-        await this.ledger.release({
-          tenantId: req.tenantId,
-          heldReceiptId: line.lien.receiptId,
-          reason: `Release request ${req.id} approved`,
-          actorUserId: callerUserId,
-          idempotencyKey: `release:full:${req.id}:${line.id}`,
-        });
-        await this.prisma.lien.update({
-          where: { id: line.lien.id },
-          data: {
-            remainingQuantity: new Prisma.Decimal(0),
-            status: 'RELEASED',
-            releasedAt: new Date(),
-          },
-        });
-      } else {
-        const result = await this.ledger.releasePartial({
-          tenantId: req.tenantId,
-          heldReceiptId: line.lien.receiptId,
-          releaseQuantity: line.quantity,
-          releaseRequestId: req.id,
-          actorUserId: callerUserId,
-          idempotencyKey: `release:partial:${req.id}:${line.id}`,
-        });
-        await this.prisma.lien.update({
-          where: { id: line.lien.id },
-          data: {
-            // Lien's active leaf shifts to the new smaller HELD_LIEN.
-            receiptId: result.remainingHeld.id,
-            remainingQuantity: line.lien.remainingQuantity.minus(line.quantity),
-            status: 'PARTIALLY_RELEASED',
-          },
-        });
-      }
+      perLien.set(
+        line.lienId,
+        (perLien.get(line.lienId) ?? D(0)).plus(line.quantity),
+      );
     }
+    const lienIds = [...perLien.keys()].sort();
 
-    await this.prisma.releaseRequest.update({
-      where: { id: req.id },
-      data: {
-        status: ReleaseRequestStatus.APPROVED,
-        decidedById: callerUserId,
-        decidedAt: new Date(),
+    await withTransition(
+      this.prisma,
+      (tx) =>
+        tx.releaseRequest.updateMany({
+          where: { id: req.id, status: ReleaseRequestStatus.PENDING },
+          data: {
+            status: ReleaseRequestStatus.APPROVED,
+            decidedById: callerUserId,
+            decidedAt: new Date(),
+          },
+        }),
+      () => this.notPendingConflict(),
+      async (tx) => {
+        await this.security.spendOtp(otp, tx);
+        await lockRows(tx, 'liens', lienIds);
+        for (const lienId of lienIds) {
+          await this.releaseLien(
+            tx,
+            req,
+            lienId,
+            perLien.get(lienId)!,
+            callerUserId,
+          );
+        }
+        // The decision in the tenant's activity log, with it (AUD-01).
+        await tx.activityLog.create({
+          data: {
+            tenantId: req.tenantId,
+            userId: callerUserId,
+            action: 'release_request.approved',
+            entityType: 'RELEASE_REQUEST',
+            entityId: req.id,
+            description: `${req.financierOrg.name} approved a release from ${lienIds.length} lien(s)`,
+          },
+        });
       },
-    });
+      { timeoutMs: 30_000 },
+    );
 
     void this.notifications
       .notifyUser(req.clientId, {
@@ -483,7 +517,9 @@ export class ReleaseRequestsService {
     requestId: string,
     dto: RejectReleaseRequestDto,
   ) {
-    const { financierOrg } = await this.requireFinancierOrg(callerUserId);
+    const { financierOrg } = await this.requireFinancierOrg(callerUserId, {
+      allowSuspended: true,
+    });
     const req = await this.prisma.releaseRequest.findFirst({
       where: { id: requestId, financierOrgId: financierOrg.id },
       include: { financierOrg: { select: { name: true } } },
@@ -495,14 +531,27 @@ export class ReleaseRequestsService {
         message: `Cannot reject a request in status ${req.status}`,
       });
     }
-    await this.prisma.releaseRequest.update({
-      where: { id: req.id },
-      data: {
-        status: ReleaseRequestStatus.REJECTED,
-        decisionReason: dto.reason,
-        decidedById: callerUserId,
-        decidedAt: new Date(),
-      },
+    await this.prisma.$transaction(async (tx) => {
+      const moved = await tx.releaseRequest.updateMany({
+        where: { id: req.id, status: ReleaseRequestStatus.PENDING },
+        data: {
+          status: ReleaseRequestStatus.REJECTED,
+          decisionReason: dto.reason,
+          decidedById: callerUserId,
+          decidedAt: new Date(),
+        },
+      });
+      if (moved.count === 0) throw this.notPendingConflict();
+      await tx.activityLog.create({
+        data: {
+          tenantId: req.tenantId,
+          userId: callerUserId,
+          action: 'release_request.rejected',
+          entityType: 'RELEASE_REQUEST',
+          entityId: req.id,
+          description: `${req.financierOrg.name} rejected a release request: ${dto.reason}`,
+        },
+      });
     });
 
     void this.notifications
@@ -523,19 +572,119 @@ export class ReleaseRequestsService {
   // Helpers
   // ═══════════════════════════════════════════════════════════════════════
 
-  private async notifyFinancierUsers(
+  private notPendingConflict() {
+    return new ConflictException({
+      code: 'RELEASE_REQUEST_NOT_PENDING',
+      message:
+        'This release request was decided or cancelled while your request was in flight.',
+    });
+  }
+
+  /**
+   * Release `quantity` of one lien inside the approval transaction. The
+   * lien row is locked by the caller. What is still liened is read from the
+   * held leaf itself, which is the truth the ledger enforces.
+   */
+  private async releaseLien(
+    tx: Parameters<Parameters<typeof withTransition>[3]>[0],
+    req: {
+      id: string;
+      tenantId: string;
+      clientId: string;
+      financierOrgId: string;
+    },
+    lienId: string,
+    quantity: Prisma.Decimal,
+    actorUserId: string,
+  ) {
+    const lien = await tx.lien.findUnique({ where: { id: lienId } });
+    if (
+      !lien ||
+      lien.clientId !== req.clientId ||
+      lien.financierOrgId !== req.financierOrgId
+    ) {
+      throw new ConflictException({
+        code: 'LIEN_NOT_FOUND',
+        message: `Lien ${lienId} is not part of this client's collateral with your organisation.`,
+      });
+    }
+    if (lien.status !== 'ACTIVE' && lien.status !== 'PARTIALLY_RELEASED') {
+      throw new ConflictException({
+        code: 'LIEN_NOT_ACTIVE',
+        message: `Lien ${lienId} is in status ${lien.status}; cannot release`,
+      });
+    }
+    const leaf = await tx.receipt.findFirst({
+      where: { id: lien.receiptId, tenantId: req.tenantId },
+      select: { quantity: true, status: true },
+    });
+    if (!leaf || leaf.status !== 'HELD_LIEN') {
+      throw new ConflictException({
+        code: 'LIEN_NOT_ACTIVE',
+        message: `The goods under lien ${lienId} are no longer held; cannot release`,
+      });
+    }
+    if (quantity.gt(leaf.quantity)) {
+      throw new ConflictException({
+        code: 'QUANTITY_EXCEEDS_LIEN',
+        message: `Lien ${lienId} has ${leaf.quantity.toString()} remaining; requested ${quantity.toString()}`,
+        lienId,
+        available: leaf.quantity.toString(),
+      });
+    }
+
+    const key = `release:${req.id}:${lienId}`;
+    if (quantity.eq(leaf.quantity)) {
+      await this.ledger.release(
+        {
+          tenantId: req.tenantId,
+          heldReceiptId: lien.receiptId,
+          expectedStatus: 'HELD_LIEN',
+          expectedTxnId: lien.pledgeId,
+          reason: `Release request ${req.id} approved`,
+          actorUserId,
+          idempotencyKey: key,
+        },
+        { tx },
+      );
+      await tx.lien.update({
+        where: { id: lienId },
+        data: {
+          remainingQuantity: new Prisma.Decimal(0),
+          status: 'RELEASED',
+          releasedAt: new Date(),
+        },
+      });
+      return;
+    }
+    const { remainingHeld } = await this.ledger.releasePartial(
+      {
+        tenantId: req.tenantId,
+        heldReceiptId: lien.receiptId,
+        releaseQuantity: quantity,
+        releaseRequestId: req.id,
+        expectedTxnId: lien.pledgeId,
+        actorUserId,
+        idempotencyKey: key,
+      },
+      { tx },
+    );
+    await tx.lien.update({
+      where: { id: lienId },
+      data: {
+        // The lien now covers the smaller HELD_LIEN leaf, and exactly it.
+        receiptId: remainingHeld.id,
+        remainingQuantity: remainingHeld.quantity,
+        status: 'PARTIALLY_RELEASED',
+      },
+    });
+  }
+
+  private notifyFinancierUsers(
     financierOrgId: string,
     payload: Parameters<NotificationsService['notifyUser']>[1],
   ) {
-    const users = await this.prisma.user.findMany({
-      where: { financierOrgId, status: 'ACTIVE' },
-      select: { id: true },
-    });
-    await Promise.all(
-      users.map((u) =>
-        this.notifications.notifyUser(u.id, payload).catch(() => undefined),
-      ),
-    );
+    return this.notifications.notifyFinancierOrg(financierOrgId, payload);
   }
 
   private readonly requestInclude = {
