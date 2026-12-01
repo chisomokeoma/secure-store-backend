@@ -29,7 +29,7 @@ import { CurrentUser } from '../common/decorators/user.decorator';
 
 @ApiTags('Admin Managers')
 @ApiBearerAuth()
-@Roles('TENANT_ADMIN', 'GLOBAL_ADMIN')
+@Roles('TENANT_ADMIN')
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('admin/managers')
 export class ManagersController {
@@ -113,9 +113,10 @@ export class ManagersController {
   })
   createManager(
     @CurrentUser('tenantId') tenantId: string,
+    @CurrentUser('id') userId: string,
     @Body() dto: CreateManagerDto,
   ) {
-    return this.managersService.createManager(tenantId, dto);
+    return this.managersService.createManager(tenantId, dto, userId);
   }
 
   @Patch(':id')
@@ -189,14 +190,16 @@ export class ManagersController {
 
   @Post(':id/reset-password')
   @ApiOperation({
-    summary: 'Reset manager password',
-    description: 'Generates a new temp password. Returns credentials ONCE.',
+    summary: 'Send the manager a link to set a new password',
+    description:
+      'Emails an invite (never signed in) or a reset link to the manager. No password is returned or set here (SEC-09). Audited.',
   })
   @ApiParam({ name: 'id' })
   resetPassword(
     @CurrentUser('tenantId') tenantId: string,
+    @CurrentUser('id') actorUserId: string,
     @Param('id') id: string,
   ) {
-    return this.managersService.resetPassword(tenantId, id);
+    return this.managersService.resetPassword(tenantId, id, actorUserId);
   }
 }

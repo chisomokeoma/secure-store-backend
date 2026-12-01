@@ -8,7 +8,7 @@ import { CurrentUser } from '../../common/decorators/user.decorator';
 
 @ApiTags('Admin Reports')
 @ApiBearerAuth()
-@Roles('TENANT_ADMIN', 'GLOBAL_ADMIN')
+@Roles('TENANT_ADMIN')
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('admin/reports')
 export class AdminReportController {

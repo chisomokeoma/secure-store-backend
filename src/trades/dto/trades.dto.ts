@@ -1,11 +1,14 @@
-import { IsString, IsOptional } from 'class-validator';
+import { IsNumber, IsOptional, IsPositive, IsString } from 'class-validator';
 
-// Reworked flow: clients do NOT set trade terms here — they just push the
-// selected receipt to the exchange. Pricing is fully exchange-driven and
-// arrives via the (deferred) settlement webhook. Payload is just the receipt.
+// The seller lists a whole receipt at a price per unit (FLOW-06, decision
+// D-9); the listing lapses after TRADE_LISTING_TTL_DAYS.
 export class CreateTradeDto {
   @IsString()
   receiptId!: string;
+
+  @IsNumber({ maxDecimalPlaces: 2 })
+  @IsPositive()
+  pricePerUnit!: number;
 
   // 2FA fields — see CreateWithdrawalDto for semantics.
   @IsOptional()

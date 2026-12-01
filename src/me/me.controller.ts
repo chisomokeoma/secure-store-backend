@@ -11,6 +11,8 @@ import {
   HttpCode,
   HttpStatus,
 } from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
+import { CODE_REQUEST, PASSWORD_RECHECK } from '../common/throttling/limits';
 import {
   ApiTags,
   ApiOperation,
@@ -20,12 +22,21 @@ import {
   ApiQuery,
 } from '@nestjs/swagger';
 import { MeService } from './me.service';
+import { UpdateNotificationPrefsDto } from './dto/notification-prefs.dto';
 import { SecurityService } from '../security/security.service';
+import { RequestOwnOtpDto } from '../security/dto/request-otp.dto';
+import {
+  ChangePinDto,
+  DisableTwoFactorDto,
+  PasswordConfirmDto,
+  SetPinDto,
+} from '../security/dto/account-security.dto';
+import { ChangePasswordDto } from '../users/dto/users.dto';
 import { UsersService } from '../users/users.service';
 import { UpdateProfileDto } from '../users/dto/users.dto';
 import { JwtAuthGuard } from '../auth/jwt.guard';
 import { CurrentUser } from '../common/decorators/user.decorator';
-import { TransactionOtpPurpose } from '@prisma/client';
+import { csvFile } from '../common/csv';
 
 @ApiTags('Me (User Settings)')
 @ApiBearerAuth()
@@ -88,7 +99,7 @@ export class MeController {
   @Get('transactions')
   @ApiOperation({
     summary:
-      "Caller's unified transaction history (?type=DEPOSIT|WITHDRAWAL|LOAN|PLEDGE|TRADE, ?from, ?to, ?search, ?page, ?limit)",
+      "Caller's unified transaction history (?type=DEPOSIT|WITHDRAWAL|PLEDGE|RELEASE|TRADE|LOAN, ?from, ?to, ?search, ?page, ?limit). PLEDGE is pledges to banks; LOAN is the legacy loans.",
   })
   @ApiQuery({ name: 'type', required: false })
   @ApiQuery({ name: 'from', required: false, description: 'ISO date string' })
@@ -114,6 +125,35 @@ export class MeController {
       page,
       limit,
     });
+  }
+
+  @Get('transactions/export')
+  @ApiOperation({
+    summary:
+      "Download the caller's transactions as CSV (FLOW-10): every row for the same filters as GET /me/transactions, not one page. A real text/csv file, not the JSON envelope.",
+  })
+  @ApiQuery({ name: 'type', required: false })
+  @ApiQuery({ name: 'from', required: false, description: 'ISO date string' })
+  @ApiQuery({ name: 'to', required: false, description: 'ISO date string' })
+  @ApiQuery({ name: 'search', required: false })
+  async exportTransactions(
+    @CurrentUser('tenantId') tenantId: string,
+    @CurrentUser('id') userId: string,
+    @Query('type') type?: string,
+    @Query('from') from?: string,
+    @Query('to') to?: string,
+    @Query('search') search?: string,
+  ) {
+    const csv = await this.meService.exportTransactions(tenantId, userId, {
+      type,
+      from,
+      to,
+      search,
+    });
+    return csvFile(
+      `transactions-${new Date().toISOString().slice(0, 10)}.csv`,
+      csv,
+    );
   }
 
   @Get('transactions/:type/:id')
@@ -169,11 +209,13 @@ export class MeController {
   })
   updateProfile(
     @CurrentUser('id') userId: string,
+    @CurrentUser('roles') tokenRoles: string[],
     @Body() body: UpdateProfileDto,
   ) {
-    return this.users.updateMe(body, userId);
+    return this.users.updateMe(body, userId, tokenRoles);
   }
 
+  @Throttle(PASSWORD_RECHECK)
   @Post('change-password')
   @ApiOperation({
     summary:
@@ -192,20 +234,21 @@ export class MeController {
   })
   changePassword(
     @CurrentUser('id') userId: string,
-    @Body('currentPassword') currentPassword: string,
-    @Body('newPassword') newPassword: string,
-    @Body('otp') otp: string,
+    @CurrentUser('sessionId') sessionId: string,
+    @Body() body: ChangePasswordDto,
   ) {
     return this.meService.changePassword(
       userId,
-      currentPassword,
-      newPassword,
-      otp,
+      body.currentPassword,
+      body.newPassword,
+      body.otp,
+      sessionId,
     );
   }
 
   // ── Transaction PIN ─────────────────────────────────────────────────────
 
+  @Throttle(PASSWORD_RECHECK)
   @Post('transaction-pin')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
@@ -224,12 +267,16 @@ export class MeController {
   })
   setTransactionPin(
     @CurrentUser('id') userId: string,
-    @Body('password') password: string,
-    @Body('pin') pin: string,
+    @Body() body: SetPinDto,
   ) {
-    return this.security.setTransactionPin({ userId, password, pin });
+    return this.security.setTransactionPin({
+      userId,
+      password: body.password!,
+      pin: body.pin!,
+    });
   }
 
+  @Throttle(PASSWORD_RECHECK)
   @Patch('transaction-pin')
   @ApiOperation({
     summary:
@@ -248,18 +295,17 @@ export class MeController {
   })
   changeTransactionPin(
     @CurrentUser('id') userId: string,
-    @Body('password') password: string,
-    @Body('currentPin') currentPin: string,
-    @Body('newPin') newPin: string,
+    @Body() body: ChangePinDto,
   ) {
     return this.security.changeTransactionPin({
       userId,
-      password,
-      currentPin,
-      newPin,
+      password: body.password!,
+      currentPin: body.currentPin!,
+      newPin: body.newPin!,
     });
   }
 
+  @Throttle(PASSWORD_RECHECK)
   @Delete('transaction-pin')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
@@ -275,13 +321,17 @@ export class MeController {
   })
   clearTransactionPin(
     @CurrentUser('id') userId: string,
-    @Body('password') password: string,
+    @Body() body: PasswordConfirmDto,
   ) {
-    return this.security.clearTransactionPin({ userId, password });
+    return this.security.clearTransactionPin({
+      userId,
+      password: body.password!,
+    });
   }
 
   // ── Two-Factor Authentication ───────────────────────────────────────────
 
+  @Throttle(PASSWORD_RECHECK)
   @Post('two-factor/enable')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
@@ -297,11 +347,12 @@ export class MeController {
   })
   enableTwoFactor(
     @CurrentUser('id') userId: string,
-    @Body('password') password: string,
+    @Body() body: PasswordConfirmDto,
   ) {
-    return this.security.enableTwoFactor({ userId, password });
+    return this.security.enableTwoFactor({ userId, password: body.password! });
   }
 
+  @Throttle(PASSWORD_RECHECK)
   @Post('two-factor/disable')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
@@ -320,54 +371,40 @@ export class MeController {
   })
   disableTwoFactor(
     @CurrentUser('id') userId: string,
-    @Body('password') password: string,
-    @Body('otp') otp: string,
+    @Body() body: DisableTwoFactorDto,
   ) {
-    return this.security.disableTwoFactor({ userId, password, otp });
+    return this.security.disableTwoFactor({
+      userId,
+      password: body.password!,
+      otp: body.otp!,
+    });
   }
 
   // ── Transaction OTP request (client-initiated) ──────────────────────────
 
+  @Throttle(CODE_REQUEST)
   @Post('transactions/request-otp')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary:
-      'Request an OTP for an upcoming 2FA-gated transaction. Purposes: WITHDRAWAL, LOAN, TRADE, DISABLE_2FA. Always returns success — does not reveal whether the user has 2FA enabled.',
-  })
-  @ApiBody({
-    schema: {
-      type: 'object',
-      required: ['purpose'],
-      properties: {
-        purpose: {
-          type: 'string',
-          enum: ['WITHDRAWAL', 'LOAN', 'TRADE', 'DISABLE_2FA'],
-        },
-      },
-    },
+      'Request an OTP for an upcoming 2FA-gated transaction. Purposes: WITHDRAWAL, LOAN, TRADE, DISABLE_2FA, CHANGE_PASSWORD. Pass `resourceId` (the receipt) to tie the code to that one action. Always returns success — does not reveal whether the user has 2FA enabled.',
   })
   requestTransactionOtp(
     @CurrentUser('id') userId: string,
-    @Body('purpose') purpose: TransactionOtpPurpose,
+    @Body() dto: RequestOwnOtpDto,
   ) {
-    return this.security.requestTransactionOtp({ userId, purpose });
+    return this.security.requestTransactionOtp({
+      userId,
+      purpose: dto.purpose,
+      resourceId: dto.resourceId,
+    });
   }
 
   @Patch('notification-prefs')
   @ApiOperation({ summary: 'Update notification preferences' })
-  @ApiBody({
-    schema: {
-      type: 'object',
-      properties: {
-        email: { type: 'boolean' },
-        sms: { type: 'boolean' },
-        inApp: { type: 'boolean' },
-      },
-    },
-  })
   updateNotificationPrefs(
     @CurrentUser('id') userId: string,
-    @Body() body: any,
+    @Body() body: UpdateNotificationPrefsDto,
   ) {
     return this.meService.updateNotificationPrefs(userId, body);
   }

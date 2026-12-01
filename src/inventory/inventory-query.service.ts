@@ -223,6 +223,7 @@ export class InventoryQueryService {
       supersededAt: r.supersededAt,
       quantity: r.quantity.toString(),
       commodity: r.commodity.name,
+      commodityId: r.commodityId,
       unit: r.commodity.unitOfMeasure,
       // ── Printable / emailable receipt fields ─────────────────────────────
       // Everything below this comment exists specifically because the FE
@@ -245,6 +246,8 @@ export class InventoryQueryService {
             profilePhotoUrl: r.approvedBy.profilePhotoUrl ?? null,
           }
         : null,
+      // The FE's financier picker needs the id (FLOW-04).
+      warehouseId: r.warehouseId,
       warehouse: { name: r.warehouse.name, location: r.warehouse.location },
       owner: r.client,
       provenance: {
@@ -310,17 +313,30 @@ export class InventoryQueryService {
     };
   }
 
+  /**
+   * The ledger trail of one transaction. `ownerId` limits it to that
+   * client's receipts: a trade touches both parties' goods, and each sees
+   * only their own side (EXP-06).
+   */
   async getTransactionDetail(
     tenantId: string,
     txnType: TxnType,
     txnId: string,
+    opts: { ownerId?: string } = {},
   ) {
+    const own = opts.ownerId ? { clientId: opts.ownerId } : undefined;
     const events = await this.prisma.inventoryEvent.findMany({
-      where: { tenantId, txnType, txnId },
+      where: {
+        tenantId,
+        txnType,
+        txnId,
+        ...(own ? { fromReceipt: own } : {}),
+      },
       orderBy: { occurredAt: 'asc' },
       include: {
         fromReceipt: { select: { id: true, receiptNumber: true, status: true } },
         createdReceipts: {
+          where: own,
           select: { id: true, receiptNumber: true, status: true, quantity: true },
         },
       },

@@ -12,8 +12,12 @@ import {
   IsIn,
   Matches,
   ValidateNested,
+  IsUUID,
+  IsBoolean,
+  MaxLength,
 } from 'class-validator';
 import { Transform, Type } from 'class-transformer';
+import { PartialType } from '@nestjs/swagger';
 import {
   ClientType,
   ClientMode,
@@ -142,6 +146,23 @@ export class CreateClientDocumentDto {
   @IsOptional() @IsString() mimeType?: string;
 }
 
+// ── Edit-time director and document entries (FLOW-14) ─────────────────────
+// A client edit merges by id instead of replacing the set: an entry with
+// `id` updates that row (only the fields it sends) or, with `remove: true`,
+// deletes it; an entry without `id` is new; rows the payload doesn't
+// mention stay as they are.
+export class EditDirectorDto extends PartialType(CreateDirectorDto) {
+  @IsOptional() @IsUUID() id?: string;
+  @IsOptional() @IsBoolean() remove?: boolean;
+}
+
+export class EditClientDocumentDto extends PartialType(
+  CreateClientDocumentDto,
+) {
+  @IsOptional() @IsUUID() id?: string;
+  @IsOptional() @IsBoolean() remove?: boolean;
+}
+
 export class CreateClientDto {
   // Discriminator. Omit / null defaults to INDIVIDUAL, preserving the
   // existing payload shape exactly.
@@ -193,7 +214,10 @@ export class CreateClientDto {
   @IsOptional() @IsString() idDocumentUrl?: string;
 
   @IsOptional() @IsString() bankAccountName?: string;
-  @IsOptional() @IsString() bankAccountNumber?: string;
+  // A Nigerian (NUBAN) account number: 10 digits (R-18).
+  @IsOptional()
+  @Matches(/^\d{10}$/, { message: 'bankAccountNumber must be 10 digits' })
+  bankAccountNumber?: string;
   @IsOptional() @IsString() bankName?: string;
 
   @IsOptional() @IsString() nokFullName?: string;
@@ -291,7 +315,13 @@ export class UpdateClientDto {
   focusCommodityIds?: string[];
 
   @IsOptional() @IsString() bankAccountName?: string;
-  @IsOptional() @IsString() bankAccountNumber?: string;
+  // A Nigerian (NUBAN) account number: 10 digits (R-18). The masked value
+  // the detail shows (`******6789`) may come back unchanged and is ignored.
+  @IsOptional()
+  @Matches(/^(\d{10}|\*{4,}\d{4})$/, {
+    message: 'bankAccountNumber must be 10 digits',
+  })
+  bankAccountNumber?: string;
   @IsOptional() @IsString() bankName?: string;
   @IsOptional() @IsString() nokFullName?: string;
   @IsOptional() @IsString() nokAddress?: string;
@@ -321,20 +351,20 @@ export class UpdateClientDto {
   @IsOptional() @IsDateString() idIssueDate?: string;
   @IsOptional() @IsDateString() idExpiryDate?: string;
 
-  // Directors + documents on PATCH: when supplied, fully replaces the
-  // existing set (same semantics as focusCommodityIds). Omit to leave the
-  // current rows untouched; pass `[]` to clear.
+  // Directors + documents on PATCH merge by id (see EditDirectorDto):
+  // omit to leave them untouched. Removing a director also removes the
+  // documents scoped to it.
   @IsOptional()
   @IsArray()
   @ValidateNested({ each: true })
-  @Type(() => CreateDirectorDto)
-  directors?: CreateDirectorDto[];
+  @Type(() => EditDirectorDto)
+  directors?: EditDirectorDto[];
 
   @IsOptional()
   @IsArray()
   @ValidateNested({ each: true })
-  @Type(() => CreateClientDocumentDto)
-  documents?: CreateClientDocumentDto[];
+  @Type(() => EditClientDocumentDto)
+  documents?: EditClientDocumentDto[];
 }
 
 export class CreateDepositDto {
@@ -342,7 +372,11 @@ export class CreateDepositDto {
   @IsString() commodityId!: string;
   @IsString() warehouseId!: string;
 
-  @IsNumber() @IsPositive() quantity!: number;
+  // At most 3 decimal places (INT-03); whole numbers for BAG/UNIT are
+  // checked in the service against the commodity's unit.
+  @IsNumber({ allowNaN: false, allowInfinity: false, maxDecimalPlaces: 3 })
+  @IsPositive()
+  quantity!: number;
 
   // Raw grading measurements, keyed by grading-parameter **id**
   // (the ids returned from GET /manager/commodities/:id/grading-parameters).
@@ -386,11 +420,34 @@ export class PreviewGradingDto {
 export class EditDepositDto {
   @IsOptional() @IsString() commodityId?: string;
   @IsOptional() @IsString() warehouseId?: string;
-  @IsOptional() @IsNumber() @IsPositive() quantity?: number;
+  @IsOptional()
+  @IsNumber({ allowNaN: false, allowInfinity: false, maxDecimalPlaces: 3 })
+  @IsPositive()
+  quantity?: number;
   @IsOptional() @IsObject() measurements?: Record<string, number>;
   @IsOptional() @IsString() grade?: string;
   @IsOptional() @IsDateString() dateOfDeposit?: string;
   // Free-text reason — surfaces in the ActivityLog metadata so the audit
   // trail records WHY the edit happened, not just what changed.
   @IsOptional() @IsString() editReason?: string;
+}
+
+/** POST /manager/warehouses/:warehouseId/clients/attach */
+export class AttachClientDto {
+  @IsUUID() clientId!: string;
+  @IsOptional() @IsString() @MaxLength(500) reason?: string;
+}
+
+/** DELETE /manager/warehouses/:warehouseId/clients/:clientId/attach */
+export class DetachClientDto {
+  @IsOptional() @IsString() @MaxLength(500) reason?: string;
+}
+
+/**
+ * POST /manager/clients/lookup: the identifier in the body, so a NIN or BVN
+ * never sits in a URL, where proxy, CDN and APM logs keep it (R-08).
+ */
+export class LookupClientDto {
+  @IsString() identifier!: string;
+  @IsOptional() @IsUUID() warehouseId?: string;
 }

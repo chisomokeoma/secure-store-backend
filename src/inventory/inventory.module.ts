@@ -3,6 +3,7 @@ import { PrismaModule } from '../prisma/prisma.module';
 import { InventoryLedgerService } from './inventory-ledger.service';
 import { InventoryQueryService } from './inventory-query.service';
 import { InventoryReconService } from './inventory.recon';
+import { InventoryReconScheduler } from './inventory-recon.scheduler';
 
 /**
  * Phase 2 — the inventory ledger core. Withdrawals/Loans/Trades (Phases 3–5)
@@ -14,6 +15,7 @@ import { InventoryReconService } from './inventory.recon';
     InventoryLedgerService,
     InventoryQueryService,
     InventoryReconService,
+    InventoryReconScheduler,
   ],
   exports: [
     InventoryLedgerService,

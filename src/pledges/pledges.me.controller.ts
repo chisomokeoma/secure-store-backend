@@ -9,6 +9,7 @@ import {
   Query,
   UseGuards,
 } from '@nestjs/common';
+import { Idempotent } from '../common/idempotency/idempotent.decorator';
 import {
   ApiBearerAuth,
   ApiOperation,
@@ -17,6 +18,8 @@ import {
   ApiTags,
 } from '@nestjs/swagger';
 import { JwtAuthGuard } from '../auth/jwt.guard';
+import { RolesGuard } from '../auth/roles.guard';
+import { Roles } from '../auth/roles.decorator';
 import { CurrentUser } from '../common/decorators/user.decorator';
 import { PledgesService } from './pledges.service';
 import { CreatePledgeDto } from './dto/pledges.dto';
@@ -25,13 +28,14 @@ import { CreatePledgeDto } from './dto/pledges.dto';
  * Client-side pledge + encumbrance surface under /me/*.
  * Contract: collateralRoutes in src/api/endpoints/collateral.ts.
  *
- * No role restriction — a CLIENT hits these. WM / TA / GA may also reach
- * some of them (e.g. when a WM acts on behalf of a client via on-behalf
- * flows), but pledge creation is client-only for now.
+ * CLIENT only. Every query here is scoped to the caller's own receipts,
+ * pledges and liens; no other role has a /me collateral screen. A multi-role
+ * user acting as a client (X-Active-Role: CLIENT) still passes.
  */
 @ApiTags('Me — Collateral')
 @ApiBearerAuth()
-@UseGuards(JwtAuthGuard)
+@Roles('CLIENT')
+@UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('me')
 export class PledgesMeController {
   constructor(private readonly service: PledgesService) {}
@@ -75,6 +79,7 @@ export class PledgesMeController {
     return this.service.financiersForWarehouse(userId, warehouseId);
   }
 
+  @Idempotent()
   @Post('pledges')
   @HttpCode(HttpStatus.CREATED)
   @ApiOperation({
@@ -107,6 +112,13 @@ export class PledgesMeController {
     @Query('limit') limit?: string,
   ) {
     return this.service.listMyPledges(userId, { status, page, limit });
+  }
+
+  @Get('pledges/:id')
+  @ApiOperation({ summary: "One of the caller's pledges (404 otherwise)." })
+  @ApiParam({ name: 'id' })
+  getMyPledge(@CurrentUser('id') userId: string, @Param('id') id: string) {
+    return this.service.getMyPledge(userId, id);
   }
 
   @Post('pledges/:id/cancel')

@@ -3,7 +3,11 @@ import {
   NotFoundException,
   BadRequestException,
 } from '@nestjs/common';
-import { WarehouseManagerService } from '../warehouse-manager/warehouse-manager.service';
+import {
+  TRANSACTION_CSV_COLUMNS,
+  WarehouseManagerService,
+} from '../warehouse-manager/warehouse-manager.service';
+import { toCsv } from '../common/csv';
 
 /**
  * Legacy /transactions service. Delegates to the canonical
@@ -52,25 +56,11 @@ export class TransactionsService {
     if (format && !['csv', 'json'].includes(format.toLowerCase())) {
       throw new BadRequestException('Unsupported format. Use csv or json.');
     }
-    const { data } = await this.wm.listTransactions(tenantId, {
-      limit: '10000',
-    });
+    // Every row: the paginated list caps a page at 200.
+    const data = await this.wm.findTransactions(tenantId, {});
     if (format?.toLowerCase() === 'csv') {
-      const headers = [
-        'id',
-        'type',
-        'reference',
-        'status',
-        'clientName',
-        'commodity',
-        'quantity',
-        'receiptNumber',
-        'date',
-      ];
-      const rows = data.map((row: any) =>
-        headers.map((h) => JSON.stringify(row[h] ?? '')).join(','),
-      );
-      return [headers.join(','), ...rows].join('\n');
+      // Quoted per RFC 4180, with formula cells defused (FLOW-10).
+      return toCsv(TRANSACTION_CSV_COLUMNS, data);
     }
     return data;
   }

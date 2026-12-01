@@ -3,12 +3,17 @@ import {
   NotFoundException,
   BadRequestException,
   ConflictException,
+  ForbiddenException,
 } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+import { pageParams } from '../../common/pagination';
+import { toNum } from '../../common/decimal';
+import { WAREHOUSE_PUBLIC_SELECT } from '../../common/projections';
 import { InventoryLedgerService } from '../../inventory/inventory-ledger.service';
+import { withSerializableTx } from '../../inventory/inventory.tx';
 import { NotificationsService } from '../../notifications/notifications.service';
 import { WarehouseManagerService } from '../../warehouse-manager/warehouse-manager.service';
-import { ReceiptStatus, WithdrawalStatus } from '@prisma/client';
+import { Prisma, ReceiptStatus, WithdrawalStatus } from '@prisma/client';
 import {
   statusesForGroup,
   deriveGroup,
@@ -49,25 +54,34 @@ export class AdminReceiptService {
   ) {}
 
   /** Active storage-fee policy with fallback chain; null if none configured. */
-  private async resolvePolicy(
-    tenantId: string,
-    warehouseId: string,
-    commodityId: string,
-  ) {
-    const cands = [
-      { warehouseId, commodityId },
-      { warehouseId, commodityId: null },
-      { warehouseId: null, commodityId },
-      { warehouseId: null, commodityId: null },
-    ];
-    for (const c of cands) {
-      const p = await this.prisma.storageFeePolicy.findFirst({
-        where: { tenantId, isActive: true, ...c },
-        orderBy: { createdAt: 'desc' },
-      });
-      if (p) return p;
-    }
-    return null;
+  /**
+   * The tenant's active fee policies, loaded once, and a lookup that picks
+   * the one applying to a warehouse and commodity through the fallback
+   * chain (warehouse+commodity → warehouse → commodity → tenant default),
+   * newest first. One query per request instead of up to four per row
+   * (B-19).
+   */
+  private async policyResolver(tenantId: string) {
+    const policies = await this.prisma.storageFeePolicy.findMany({
+      where: { tenantId, isActive: true },
+      orderBy: { createdAt: 'desc' },
+    });
+    return (warehouseId: string, commodityId: string) => {
+      const cands = [
+        { warehouseId, commodityId },
+        { warehouseId, commodityId: null },
+        { warehouseId: null, commodityId },
+        { warehouseId: null, commodityId: null },
+      ];
+      for (const c of cands) {
+        const p = policies.find(
+          (x) =>
+            x.warehouseId === c.warehouseId && x.commodityId === c.commodityId,
+        );
+        if (p) return p;
+      }
+      return null;
+    };
   }
 
   /**
@@ -126,8 +140,8 @@ export class AdminReceiptService {
         id: w.id,
         reference: w.reference,
         status: w.status,
-        quantity: w.quantity,
-        amount: w.totalFee,
+        quantity: toNum(w.quantity),
+        amount: toNum(w.totalFee),
         requestedAt: w.createdAt,
         paymentConfirmed: PAID_STATES.includes(w.status),
       });
@@ -139,7 +153,7 @@ export class AdminReceiptService {
         reference: l.reference,
         status: l.status,
         quantity: null,
-        amount: l.amount,
+        amount: toNum(l.amount),
         requestedAt: l.createdAt,
       });
     }
@@ -149,21 +163,89 @@ export class AdminReceiptService {
         id: t.id,
         reference: t.reference,
         status: t.status,
-        quantity: t.quantity,
-        amount: t.totalPrice,
+        quantity: toNum(t.quantity),
+        amount: toNum(t.totalPrice),
         requestedAt: t.createdAt,
       });
     }
     return map;
   }
 
-  /** Project a Receipt row + sourceEvent.actor + resolved policy into the shape the UI consumes. */
-  private async enrich(tenantId: string, r: any) {
-    const policy = await this.resolvePolicy(
-      tenantId,
-      r.warehouseId,
-      r.commodityId,
+  /**
+   * The receipts the caller may not approve (SEC-05): a deposit they
+   * recorded, or one held by a withdrawal whose payment they confirmed. The
+   * approve routes refuse these with SELF_APPROVAL_NOT_ALLOWED; the flag
+   * lets the FE say so before the admin tries.
+   */
+  private async selfApprovalBlocked(
+    tenantId: string,
+    callerUserId: string,
+    receipts: { id: string; approvalStatus: string }[],
+    requests: Map<string, ReceiptRequestInfo>,
+  ): Promise<Set<string>> {
+    const pending = receipts
+      .filter((r) => r.approvalStatus === 'PENDING')
+      .map((r) => r.id);
+    const awaiting = [...requests.entries()].filter(
+      ([, q]) =>
+        q.kind === 'WITHDRAWAL' &&
+        q.status === WithdrawalStatus.PAID_PENDING_APPROVAL,
     );
+    const withdrawalIds = awaiting.map(([, q]) => q.id);
+    const [deposits, holds, confirmed] = await Promise.all([
+      pending.length
+        ? this.prisma.inventoryEvent.findMany({
+            where: {
+              tenantId,
+              eventType: 'DEPOSIT',
+              fromReceiptId: { in: pending },
+              actorUserId: callerUserId,
+            },
+            select: { fromReceiptId: true },
+          })
+        : [],
+      // Withdrawals paid before the confirmer was recorded name them on the
+      // hold the confirmation placed.
+      withdrawalIds.length
+        ? this.prisma.inventoryEvent.findMany({
+            where: {
+              tenantId,
+              txnType: 'WITHDRAWAL',
+              eventType: 'HOLD_PLACED',
+              txnId: { in: withdrawalIds },
+              actorUserId: callerUserId,
+            },
+            select: { txnId: true },
+          })
+        : [],
+      withdrawalIds.length
+        ? this.prisma.withdrawal.findMany({
+            where: {
+              tenantId,
+              id: { in: withdrawalIds },
+              paymentConfirmedById: callerUserId,
+            },
+            select: { id: true },
+          })
+        : [],
+    ]);
+    const blocked = new Set(deposits.map((d) => d.fromReceiptId!));
+    const mine = new Set([
+      ...holds.map((h) => h.txnId),
+      ...confirmed.map((w) => w.id),
+    ]);
+    for (const [receiptId, q] of awaiting) {
+      if (mine.has(q.id)) blocked.add(receiptId);
+    }
+    return blocked;
+  }
+
+  /** Project a Receipt row + sourceEvent.actor + resolved policy into the shape the UI consumes. */
+  private enrich(
+    r: any,
+    policyFor: Awaited<ReturnType<AdminReceiptService['policyResolver']>>,
+  ) {
+    const policy = policyFor(r.warehouseId, r.commodityId);
     return {
       ...r,
       manager: r.sourceEvent?.actor
@@ -199,6 +281,7 @@ export class AdminReceiptService {
 
   async getReceipts(
     tenantId: string,
+    callerUserId: string,
     query: {
       status?: string;
       warehouseId?: string;
@@ -270,12 +353,20 @@ export class AdminReceiptService {
       .filter((r) => HELD_STATUSES.includes(r.status))
       .map((r) => r.id);
     const requestByReceipt = await this.loadHeldRequests(tenantId, heldIds);
+    const blocked = await this.selfApprovalBlocked(
+      tenantId,
+      callerUserId,
+      receipts,
+      requestByReceipt,
+    );
 
+    const policyFor = await this.policyResolver(tenantId);
     const data = await Promise.all(
       receipts.map(async (r) => ({
-        ...(await this.enrich(tenantId, r)),
+        ...this.enrich(r, policyFor),
         group: deriveGroup(r),
         request: requestByReceipt.get(r.id) ?? null,
+        selfApprovalBlocked: blocked.has(r.id),
       })),
     );
     return {
@@ -286,12 +377,16 @@ export class AdminReceiptService {
 
   // ─── DETAIL ────────────────────────────────────────────────────────────────
 
-  async getReceiptById(tenantId: string, receiptId: string) {
+  async getReceiptById(
+    tenantId: string,
+    receiptId: string,
+    callerUserId: string,
+  ) {
     const receipt = await this.prisma.receipt.findFirst({
       where: { id: receiptId, tenantId },
       include: {
         commodity: true,
-        warehouse: true,
+        warehouse: { select: WAREHOUSE_PUBLIC_SELECT },
         client: {
           select: { id: true, firstName: true, lastName: true, email: true },
         },
@@ -314,52 +409,110 @@ export class AdminReceiptService {
       },
     });
     if (!receipt) throw new NotFoundException('Receipt not found');
-    const enriched = await this.enrich(tenantId, receipt);
-    const request = HELD_STATUSES.includes(receipt.status)
-      ? (await this.loadHeldRequests(tenantId, [receipt.id])).get(receipt.id) ??
-        null
-      : null;
-    return { ...enriched, group: deriveGroup(receipt), request };
+    const enriched = this.enrich(receipt, await this.policyResolver(tenantId));
+    const requests = HELD_STATUSES.includes(receipt.status)
+      ? await this.loadHeldRequests(tenantId, [receipt.id])
+      : new Map<string, ReceiptRequestInfo>();
+    const blocked = await this.selfApprovalBlocked(
+      tenantId,
+      callerUserId,
+      [receipt],
+      requests,
+    );
+    return {
+      ...enriched,
+      // Amounts as numbers, as before (DATA-01).
+      withdrawals: receipt.withdrawals.map((w) => ({
+        ...w,
+        quantity: toNum(w.quantity),
+        storageFee: toNum(w.storageFee),
+        handlingFee: toNum(w.handlingFee),
+        totalFee: toNum(w.totalFee),
+        paidAmount: toNum(w.paidAmount),
+        lateFee: toNum(w.lateFee),
+      })),
+      loans: receipt.loans.map((l) => ({
+        ...l,
+        amount: toNum(l.amount),
+        interestRate: toNum(l.interestRate),
+        totalInterest: toNum(l.totalInterest),
+        monthlyPayment: toNum(l.monthlyPayment),
+      })),
+      group: deriveGroup(receipt),
+      request: requests.get(receipt.id) ?? null,
+      selfApprovalBlocked: blocked.has(receipt.id),
+    };
   }
 
   // ─── PENDING APPROVALS ─────────────────────────────────────────────────────
 
-  async getPendingApprovals(tenantId: string) {
-    const receipts = await this.prisma.receipt.findMany({
-      where: { tenantId, approvalStatus: 'PENDING' },
-      orderBy: { createdAt: 'asc' },
-      include: {
-        commodity: { select: { id: true, name: true, unitOfMeasure: true } },
-        warehouse: { select: { id: true, name: true, code: true } },
-        client: {
-          select: { id: true, firstName: true, lastName: true, email: true },
-        },
-        sourceEvent: {
-          include: {
-            actor: {
-              select: {
-                id: true,
-                firstName: true,
-                lastName: true,
-                managerCode: true,
-                profilePhotoUrl: true,
+  /**
+   * What a tenant admin can act on, oldest first, a page at a time (B-19):
+   * deposits awaiting approval, and withdrawals (and legacy loans) holding
+   * goods until approved. Liens, listings and pledges also wait as PENDING
+   * but are decided by others, so they're left out.
+   */
+  async getPendingApprovals(
+    tenantId: string,
+    callerUserId: string,
+    query: { page?: string; limit?: string } = {},
+  ) {
+    const { page, limit, skip } = pageParams(query.page, query.limit);
+    const where: Prisma.ReceiptWhereInput = {
+      tenantId,
+      approvalStatus: 'PENDING',
+      status: { in: ['PENDING_APPROVAL', 'HELD_WITHDRAWAL', 'HELD_LOAN'] },
+    };
+    const [receipts, total] = await Promise.all([
+      this.prisma.receipt.findMany({
+        where,
+        skip,
+        take: limit,
+        orderBy: { createdAt: 'asc' },
+        include: {
+          commodity: { select: { id: true, name: true, unitOfMeasure: true } },
+          warehouse: { select: { id: true, name: true, code: true } },
+          client: {
+            select: { id: true, firstName: true, lastName: true, email: true },
+          },
+          sourceEvent: {
+            include: {
+              actor: {
+                select: {
+                  id: true,
+                  firstName: true,
+                  lastName: true,
+                  managerCode: true,
+                  profilePhotoUrl: true,
+                },
               },
             },
           },
         },
-      },
-    });
+      }),
+      this.prisma.receipt.count({ where }),
+    ]);
     const heldIds = receipts
       .filter((r) => HELD_STATUSES.includes(r.status))
       .map((r) => r.id);
     const requestByReceipt = await this.loadHeldRequests(tenantId, heldIds);
-    return Promise.all(
-      receipts.map(async (r) => ({
-        ...(await this.enrich(tenantId, r)),
-        group: deriveGroup(r),
-        request: requestByReceipt.get(r.id) ?? null,
-      })),
+    const blocked = await this.selfApprovalBlocked(
+      tenantId,
+      callerUserId,
+      receipts,
+      requestByReceipt,
     );
+    const policyFor = await this.policyResolver(tenantId);
+    const data = receipts.map((r) => ({
+      ...this.enrich(r, policyFor),
+      group: deriveGroup(r),
+      request: requestByReceipt.get(r.id) ?? null,
+      selfApprovalBlocked: blocked.has(r.id),
+    }));
+    return {
+      data,
+      meta: { page, limit, total, totalPages: Math.ceil(total / limit) },
+    };
   }
 
   // ─── STATS ─────────────────────────────────────────────────────────────────
@@ -495,19 +648,59 @@ export class AdminReceiptService {
     tenantId: string,
     receiptId: string,
     adminId: string,
-    _dto: { notes?: string },
+    dto: { notes?: string },
   ) {
+    // Maker-checker (SEC-05): whoever recorded the deposit can't approve it.
+    const deposit = await this.prisma.inventoryEvent.findFirst({
+      where: { tenantId, fromReceiptId: receiptId, eventType: 'DEPOSIT' },
+      select: { actorUserId: true },
+    });
+    if (deposit?.actorUserId && deposit.actorUserId === adminId) {
+      throw new ForbiddenException({
+        code: 'SELF_APPROVAL_NOT_ALLOWED',
+        message:
+          'You recorded this deposit, so another administrator must approve it.',
+      });
+    }
+
     // Goes through the ledger so the APPROVED event is recorded and the tree
-    // node transitions PENDING_APPROVAL → ACTIVE consistently.
-    const result = await this.ledger.approveReceipt({
-      tenantId,
-      receiptId,
-      actorUserId: adminId,
-      idempotencyKey: `RECEIPT:${receiptId}:approve`,
+    // node transitions PENDING_APPROVAL → ACTIVE consistently. The approval
+    // and its notes go in the activity log with it (AUD-01, P2-45).
+    const notes = dto.notes?.trim() || null;
+    const result = await withSerializableTx(this.prisma, async (tx) => {
+      // A replayed approval returns the earlier result; log it once.
+      const before = await tx.receipt.findFirst({
+        where: { id: receiptId, tenantId },
+        select: { status: true },
+      });
+      const approved = await this.ledger.approveReceipt(
+        {
+          tenantId,
+          receiptId,
+          actorUserId: adminId,
+          idempotencyKey: `RECEIPT:${receiptId}:approve`,
+        },
+        { tx },
+      );
+      if (before?.status !== 'PENDING_APPROVAL') return approved;
+      await tx.activityLog.create({
+        data: {
+          tenantId,
+          userId: adminId,
+          action: 'receipt.approved',
+          entityType: 'RECEIPT',
+          entityId: receiptId,
+          description: notes
+            ? `Deposit ${approved.receiptNumber} was approved: ${notes}`
+            : `Deposit ${approved.receiptNumber} was approved`,
+          metadata: notes ? { notes } : undefined,
+        },
+      });
+      return approved;
     });
 
-    const ctx = await this.prisma.receipt.findUnique({
-      where: { id: receiptId },
+    const ctx = await this.prisma.receipt.findFirst({
+      where: { id: receiptId, tenantId },
       select: {
         receiptNumber: true,
         warehouseId: true,
@@ -555,16 +748,37 @@ export class AdminReceiptService {
     if (!rejectionReason?.trim()) {
       throw new BadRequestException('rejectionReason is required');
     }
-    const result = await this.ledger.rejectReceipt({
-      tenantId,
-      receiptId,
-      actorUserId: adminId,
-      reason: rejectionReason,
-      idempotencyKey: `RECEIPT:${receiptId}:reject`,
+    const result = await withSerializableTx(this.prisma, async (tx) => {
+      const before = await tx.receipt.findFirst({
+        where: { id: receiptId, tenantId },
+        select: { status: true },
+      });
+      const rejected = await this.ledger.rejectReceipt(
+        {
+          tenantId,
+          receiptId,
+          actorUserId: adminId,
+          reason: rejectionReason,
+          idempotencyKey: `RECEIPT:${receiptId}:reject`,
+        },
+        { tx },
+      );
+      if (before?.status !== 'PENDING_APPROVAL') return rejected;
+      await tx.activityLog.create({
+        data: {
+          tenantId,
+          userId: adminId,
+          action: 'receipt.rejected',
+          entityType: 'RECEIPT',
+          entityId: receiptId,
+          description: `Deposit ${rejected.receiptNumber} was rejected: ${rejectionReason}`,
+        },
+      });
+      return rejected;
     });
 
-    const ctx = await this.prisma.receipt.findUnique({
-      where: { id: receiptId },
+    const ctx = await this.prisma.receipt.findFirst({
+      where: { id: receiptId, tenantId },
       select: {
         receiptNumber: true,
         clientId: true,

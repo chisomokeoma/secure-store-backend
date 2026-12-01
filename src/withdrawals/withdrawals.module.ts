@@ -4,9 +4,10 @@ import { WithdrawalsService } from './withdrawals.service';
 import { WithdrawalsCleanupService } from './withdrawals.cleanup.service';
 import { InventoryModule } from '../inventory/inventory.module';
 import { StorageFeesModule } from '../storage-fees/storage-fees.module';
+import { PaymentSettingsModule } from '../payment-settings/payment-settings.module';
 
 @Module({
-  imports: [InventoryModule, StorageFeesModule],
+  imports: [InventoryModule, StorageFeesModule, PaymentSettingsModule],
   controllers: [WithdrawalsController],
   // WithdrawalsCleanupService is providered here (not exported) — it's a
   // background-only consumer of Prisma + Notifications, runs on its own

@@ -2,6 +2,7 @@ import { Global, Module } from '@nestjs/common';
 import { MulterModule } from '@nestjs/platform-express';
 import { memoryStorage } from 'multer';
 import { StorageController } from './storage.controller';
+import { StorageAccessService } from './storage-access.service';
 import { StorageService } from './storage.service';
 import { LocalDiskStorageProvider } from './local.provider';
 import { STORAGE_PROVIDER } from './storage.types';
@@ -38,6 +39,7 @@ import { STORAGE_PROVIDER } from './storage.types';
   controllers: [StorageController],
   providers: [
     StorageService,
+    StorageAccessService,
     {
       provide: STORAGE_PROVIDER,
       useClass: LocalDiskStorageProvider,

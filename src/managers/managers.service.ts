@@ -5,10 +5,16 @@ import {
   BadRequestException,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
-import { UserStatus } from '@prisma/client';
+import { SessionsService } from '../sessions/sessions.service';
+import { PasswordLinksService } from '../password-links/password-links.service';
+import {
+  addWarehousesToManager,
+  removeManagerFromWarehouse,
+} from './warehouse-roster';
+import { FRONTEND_ROUTES, frontendUrl } from '../common/frontend-url';
+import { StorageService } from '../storage/storage.service';
+import { Prisma, UserStatus } from '@prisma/client';
 import { statusesForGroup } from '../inventory/inventory.types';
-import * as bcrypt from 'bcrypt';
-import * as crypto from 'crypto';
 import {
   CreateManagerDto,
   UpdateManagerDto,
@@ -17,7 +23,12 @@ import {
 
 @Injectable()
 export class ManagersService {
-  constructor(private prisma: PrismaService) {}
+  constructor(
+    private prisma: PrismaService,
+    private storage: StorageService,
+    private sessions: SessionsService,
+    private links: PasswordLinksService,
+  ) {}
 
   // ─────────────────────────────────────────────────────────────
   // HELPERS
@@ -51,19 +62,6 @@ export class ManagersService {
     throw new ConflictException(
       'Cannot generate a unique login email for this name combination',
     );
-  }
-
-  /** Generates a secure 12-char temp password: mixed case + digits + symbol */
-  private generateTempPassword(): string {
-    const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
-    const lower = 'abcdefghjkmnpqrstuvwxyz';
-    const digits = '23456789';
-    const symbols = '!@#$%&';
-    const all = upper + lower + digits + symbols;
-
-    const pick = (chars: string) => chars[crypto.randomInt(chars.length)];
-    const rest = Array.from({ length: 8 }, () => pick(all)).join('');
-    return pick(upper) + pick(lower) + pick(digits) + pick(symbols) + rest;
   }
 
   /** Generates MNG-YYYY-XXXX manager code */
@@ -119,6 +117,8 @@ export class ManagersService {
           profilePhotoUrl: true,
           status: true,
           createdAt: true,
+          // Read to say whether one is set; never returned.
+          transactionPinHash: true,
           managerAssignments: {
             where: { unassignedAt: null },
             include: {
@@ -139,7 +139,12 @@ export class ManagersService {
 
     return {
       stats: { total, active: activeCount, inactive: inactiveCount },
-      data: managers,
+      // `pinSet`: whether the manager can sign in at a desk, which needs
+      // their own PIN (decision D-12).
+      data: managers.map(({ transactionPinHash, ...m }) => ({
+        ...m,
+        pinSet: !!transactionPinHash,
+      })),
       meta: { page, limit, total, totalPages: Math.ceil(total / limit) },
     };
   }
@@ -385,8 +390,27 @@ export class ManagersService {
   // CREATE
   // ─────────────────────────────────────────────────────────────
 
-  async createManager(tenantId: string, dto: CreateManagerDto) {
+  async createManager(
+    tenantId: string,
+    dto: CreateManagerDto,
+    actorUserId: string,
+  ) {
     const { personalInfo, accountSetup, warehouseIds = [] } = dto;
+    // The manager sets their own password from an emailed link (SEC-09),
+    // so they need an address of their own.
+    if (!personalInfo.contactEmail?.trim()) {
+      throw new BadRequestException({
+        code: 'CONTACT_EMAIL_REQUIRED',
+        message:
+          'A contact email is needed: the manager sets their password from a link sent there.',
+      });
+    }
+    // Shown to every admin through an authenticated fetch, so it must be a
+    // photo this organisation uploaded — never an arbitrary URL.
+    const profilePhotoUrl = await this.storage.acceptDocumentUrl(
+      personalInfo.profilePhotoUrl,
+      { kinds: ['PROFILE_PHOTO'], tenantId },
+    );
 
     // 1. Get WAREHOUSE_MANAGER role
     const managerRole = await this.prisma.role.findUnique({
@@ -402,8 +426,8 @@ export class ManagersService {
       personalInfo.firstName,
       personalInfo.lastName,
     );
-    const tempPassword = this.generateTempPassword();
-    const hashedPassword = await bcrypt.hash(tempPassword, 10);
+    // Nobody knows this password: the manager sets theirs from the invite.
+    const hashedPassword = await this.links.unknowablePasswordHash();
     const managerCode = await this.generateManagerCode();
 
     // 3. Validate warehouse IDs belong to tenant
@@ -437,7 +461,7 @@ export class ManagersService {
           employmentDate: personalInfo.employmentDate
             ? new Date(personalInfo.employmentDate)
             : undefined,
-          profilePhotoUrl: personalInfo.profilePhotoUrl,
+          profilePhotoUrl,
           managerCode,
           tenantId,
           status: UserStatus.ACTIVE,
@@ -458,15 +482,13 @@ export class ManagersService {
         },
       });
 
-      // Create warehouse assignments
+      // Roster the new manager (and rotate those warehouses' desk passwords).
       if (warehouseIds.length > 0) {
-        await tx.warehouseManagerAssignment.createMany({
-          data: warehouseIds.map((wId) => ({
-            tenantId,
-            warehouseId: wId,
-            managerId: user.id,
-            assignedBy: user.id, // self-assigned via admin creation
-          })),
+        await addWarehousesToManager(tx, {
+          tenantId,
+          managerId: user.id,
+          warehouseIds,
+          assignedBy: actorUserId,
         });
       }
 
@@ -492,9 +514,16 @@ export class ManagersService {
       },
       credentials: {
         email: loginEmail,
-        temporaryPassword: tempPassword,
-        loginUrl: 'https://secure-store-indol.vercel.app/sign-in',
+        loginUrl: frontendUrl(FRONTEND_ROUTES.signIn),
       },
+      // Where the link to set a password went; null if it couldn't be
+      // sent (send another with POST /admin/managers/:id/reset-password).
+      invite: await this.links
+        .sendInvite(manager, {
+          invitedBy: "Your organisation's administrator",
+          reference: { label: 'Manager code', value: manager.managerCode! },
+        })
+        .catch(() => null),
     };
   }
 
@@ -513,6 +542,14 @@ export class ManagersService {
     if (!manager) throw new NotFoundException('Manager not found');
 
     const info = dto.personalInfo ?? {};
+    const profilePhotoUrl = await this.storage.acceptDocumentUrl(
+      info.profilePhotoUrl,
+      {
+        kinds: ['PROFILE_PHOTO'],
+        tenantId,
+        current: manager.profilePhotoUrl,
+      },
+    );
     return this.prisma.user.update({
       where: { id },
       data: {
@@ -527,7 +564,7 @@ export class ManagersService {
         employmentDate: info.employmentDate
           ? new Date(info.employmentDate)
           : undefined,
-        profilePhotoUrl: info.profilePhotoUrl,
+        profilePhotoUrl,
         permissions: (dto.accountSetup?.permissions as any) ?? undefined,
         notificationPrefs:
           (dto.accountSetup?.notificationPrefs as any) ?? undefined,
@@ -558,7 +595,28 @@ export class ManagersService {
       },
     });
     if (!manager) throw new NotFoundException('Manager not found');
-    return this.prisma.user.update({ where: { id }, data: { status } });
+    const [updated] = await this.prisma.$transaction([
+      this.prisma.user.update({
+        where: { id },
+        data: { status },
+        select: {
+          id: true,
+          email: true,
+          firstName: true,
+          lastName: true,
+          managerCode: true,
+          profilePhotoUrl: true,
+          status: true,
+          updatedAt: true,
+        },
+      }),
+      // A suspended or deactivated manager is signed out at once, at the
+      // desk too (AUTH-01).
+      ...(status === UserStatus.ACTIVE
+        ? []
+        : [this.sessions.endAllFor([id], `MANAGER_${status}`)]),
+    ]);
+    return updated;
   }
 
   async activateManager(tenantId: string, id: string) {
@@ -584,41 +642,24 @@ export class ManagersService {
     assignedBy: string,
   ) {
     const manager = await this.prisma.user.findFirst({
-      where: { id: managerId, tenantId },
+      where: {
+        id: managerId,
+        tenantId,
+        roles: { some: { role: { name: 'WAREHOUSE_MANAGER' } } },
+      },
+      select: { id: true },
     });
     if (!manager) throw new NotFoundException('Manager not found');
 
-    // Validate warehouses
-    const warehouses = await this.prisma.warehouse.findMany({
-      where: { id: { in: dto.warehouseIds }, tenantId },
-    });
-    if (warehouses.length !== dto.warehouseIds.length) {
-      throw new BadRequestException('One or more warehouse IDs are invalid');
-    }
-
-    // Additive + idempotent: only create assignments that don't already exist
-    const existing = await this.prisma.warehouseManagerAssignment.findMany({
-      where: { managerId, tenantId, unassignedAt: null },
-      select: { warehouseId: true },
-    });
-    const existingIds = new Set(existing.map((e) => e.warehouseId));
-    const newIds = dto.warehouseIds.filter((id) => !existingIds.has(id));
-
-    if (newIds.length > 0) {
-      await this.prisma.warehouseManagerAssignment.createMany({
-        data: newIds.map((warehouseId) => ({
-          tenantId,
-          warehouseId,
-          managerId,
-          assignedBy,
-        })),
-      });
-    }
-
-    return {
-      assigned: newIds.length,
-      alreadyAssigned: dto.warehouseIds.length - newIds.length,
-    };
+    // Additive + idempotent; see warehouse-roster.ts for the rules.
+    return this.prisma.$transaction((tx) =>
+      addWarehousesToManager(tx, {
+        tenantId,
+        managerId,
+        warehouseIds: dto.warehouseIds,
+        assignedBy,
+      }),
+    );
   }
 
   async unassignWarehouse(
@@ -626,45 +667,71 @@ export class ManagersService {
     managerId: string,
     warehouseId: string,
   ) {
-    const assignment = await this.prisma.warehouseManagerAssignment.findFirst({
-      where: { managerId, warehouseId, tenantId, unassignedAt: null },
-    });
-    if (!assignment) throw new NotFoundException('Active assignment not found');
-
-    return this.prisma.warehouseManagerAssignment.update({
-      where: { id: assignment.id },
-      data: { unassignedAt: new Date() },
-    });
+    return this.prisma.$transaction((tx) =>
+      removeManagerFromWarehouse(tx, { tenantId, managerId, warehouseId }),
+    );
   }
 
   // ─────────────────────────────────────────────────────────────
   // PASSWORD RESET
   // ─────────────────────────────────────────────────────────────
 
-  async resetPassword(tenantId: string, id: string) {
+  /**
+   * Sends the manager a link to set a new password (SEC-09): an invite
+   * if they've never signed in, else a reset. The admin never sees a
+   * password; the link is audited.
+   */
+  async resetPassword(tenantId: string, id: string, actorUserId: string) {
     const manager = await this.prisma.user.findFirst({
       where: {
         id,
         tenantId,
         roles: { some: { role: { name: 'WAREHOUSE_MANAGER' } } },
       },
+      select: {
+        id: true,
+        email: true,
+        contactEmail: true,
+        firstName: true,
+        lastName: true,
+        managerCode: true,
+        status: true,
+        lastLoginAt: true,
+      },
     });
     if (!manager) throw new NotFoundException('Manager not found');
-
-    const tempPassword = this.generateTempPassword();
-    const hashedPassword = await bcrypt.hash(tempPassword, 10);
-
-    await this.prisma.user.update({
-      where: { id },
-      data: { password: hashedPassword },
+    if (manager.status !== UserStatus.ACTIVE) {
+      throw new BadRequestException({
+        code: 'USER_INACTIVE',
+        message: 'This manager is not active. Reactivate them first.',
+      });
+    }
+    const sent = await this.links.sendFromAdmin(manager, {
+      invitedBy: "Your organisation's administrator",
+      ...(manager.managerCode
+        ? { reference: { label: 'Manager code', value: manager.managerCode } }
+        : {}),
     });
-
+    await this.prisma.activityLog.create({
+      data: {
+        tenantId,
+        userId: actorUserId,
+        action: 'manager.password_link_sent',
+        entityType: 'USER',
+        entityId: manager.id,
+        description: `A link to set a password was sent to ${manager.firstName} ${manager.lastName}`,
+        metadata: {
+          severity: 'WARNING',
+          purpose: sent.purpose,
+        } as Prisma.InputJsonValue,
+      },
+    });
     return {
       credentials: {
         email: manager.email,
-        temporaryPassword: tempPassword,
-        loginUrl: 'https://secure-store-indol.vercel.app/sign-in',
+        loginUrl: frontendUrl(FRONTEND_ROUTES.signIn),
       },
+      passwordLink: sent,
     };
   }
 }

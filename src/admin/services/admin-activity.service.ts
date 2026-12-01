@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+import { pageParams } from '../../common/pagination';
 
 @Injectable()
 export class AdminActivityService {
@@ -9,9 +10,8 @@ export class AdminActivityService {
     tenantId: string,
     filters: { page?: string; limit?: string },
   ) {
-    const page = parseInt(filters.page || '1', 10);
-    const limit = parseInt(filters.limit || '20', 10);
-    const skip = (page - 1) * limit;
+    // Bounded: at most 100 a page, and no NaN or negative values (R-09).
+    const { page, limit, skip } = pageParams(filters.page, filters.limit, 20);
 
     const [logs, total] = await Promise.all([
       this.prisma.activityLog.findMany({

@@ -1,6 +1,10 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
-import { WarehouseManagerService } from '../../warehouse-manager/warehouse-manager.service';
+import { toCsv } from '../../common/csv';
+import {
+  TRANSACTION_CSV_COLUMNS,
+  WarehouseManagerService,
+} from '../../warehouse-manager/warehouse-manager.service';
 
 /**
  * Tenant-admin transaction reports. Delegates to the single canonical
@@ -24,6 +28,7 @@ export class AdminTransactionsService {
       type?: string;
       warehouseId?: string;
       clientId?: string;
+      search?: string;
       from?: string;
       to?: string;
       page?: string;
@@ -32,6 +37,7 @@ export class AdminTransactionsService {
   ) {
     return this.wm.listTransactions(tenantId, {
       type: query.type,
+      search: query.search,
       clientId: query.clientId,
       warehouseId: query.warehouseId,
       fromDate: query.from,
@@ -47,35 +53,21 @@ export class AdminTransactionsService {
       format?: string;
       type?: string;
       warehouseId?: string;
+      search?: string;
       from?: string;
       to?: string;
     },
   ) {
-    const { data } = await this.getTransactions(tenantId, {
-      ...query,
-      page: '1',
-      limit: '10000',
+    // Every matching row: the paginated list caps a page at 200.
+    const data = await this.wm.findTransactions(tenantId, {
+      type: query.type,
+      search: query.search,
+      warehouseId: query.warehouseId,
+      fromDate: query.from,
+      toDate: query.to,
     });
-
-    if (query.format === 'csv') {
-      const headers = [
-        'id',
-        'type',
-        'reference',
-        'status',
-        'clientName',
-        'commodity',
-        'quantity',
-        'receiptNumber',
-        'warehouseId',
-        'date',
-      ];
-      const rows = data.map((row: any) =>
-        headers.map((h) => JSON.stringify(row[h] ?? '')).join(','),
-      );
-      return [headers.join(','), ...rows].join('\n');
-    }
-
+    // Quoted per RFC 4180, with formula cells defused (FLOW-10).
+    if (query.format === 'csv') return toCsv(TRANSACTION_CSV_COLUMNS, data);
     return data;
   }
 }

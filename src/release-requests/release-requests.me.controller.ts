@@ -9,6 +9,7 @@ import {
   Query,
   UseGuards,
 } from '@nestjs/common';
+import { Idempotent } from '../common/idempotency/idempotent.decorator';
 import {
   ApiBearerAuth,
   ApiOperation,
@@ -17,6 +18,8 @@ import {
   ApiTags,
 } from '@nestjs/swagger';
 import { JwtAuthGuard } from '../auth/jwt.guard';
+import { RolesGuard } from '../auth/roles.guard';
+import { Roles } from '../auth/roles.decorator';
 import { CurrentUser } from '../common/decorators/user.decorator';
 import { ReleaseRequestsService } from './release-requests.service';
 import { CreateReleaseRequestDto } from './dto/release-requests.dto';
@@ -24,14 +27,17 @@ import { CreateReleaseRequestDto } from './dto/release-requests.dto';
 /**
  * Client-side release-request surface under /me/*.
  * Contract: collateralRoutes in src/api/endpoints/collateral.ts (§2.6-2.8).
+ * CLIENT only, scoped to the caller's own liens and requests.
  */
 @ApiTags('Me — Release Requests')
 @ApiBearerAuth()
-@UseGuards(JwtAuthGuard)
+@Roles('CLIENT')
+@UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('me/release-requests')
 export class ReleaseRequestsMeController {
   constructor(private readonly service: ReleaseRequestsService) {}
 
+  @Idempotent()
   @Post()
   @HttpCode(HttpStatus.CREATED)
   @ApiOperation({

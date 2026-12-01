@@ -2,6 +2,7 @@ import { Module } from '@nestjs/common';
 import { PrismaModule } from '../prisma/prisma.module';
 import { NotificationsModule } from '../notifications/notifications.module';
 import { CommodityPricesModule } from '../commodity-prices/commodity-prices.module';
+import { InventoryModule } from '../inventory/inventory.module';
 import { WarehouseLinksService } from './warehouse-links.service';
 import { FinancierWarehousesController } from './financier-warehouses.controller';
 import { AdminWarehouseLinksController } from './admin-warehouse-links.controller';
@@ -16,7 +17,12 @@ import { AdminWarehouseLinksController } from './admin-warehouse-links.controlle
  * without duplicating the query.
  */
 @Module({
-  imports: [PrismaModule, NotificationsModule, CommodityPricesModule],
+  imports: [
+    PrismaModule,
+    NotificationsModule,
+    CommodityPricesModule,
+    InventoryModule,
+  ],
   controllers: [
     FinancierWarehousesController,
     AdminWarehouseLinksController,

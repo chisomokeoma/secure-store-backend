@@ -1,4 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
+import { PENDING_PAYMENT_TTL_MINUTES } from './withdrawals.service';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { WithdrawalStatus } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
@@ -10,10 +11,9 @@ import { NotificationsService } from '../notifications/notifications.service';
  * the soft reservation drops out of the availability calc at the same point
  * the row becomes a candidate for auto-rejection here.
  *
- * If you change this, change it in WithdrawalsService too — keeping them
- * in lock-step prevents the "still reserved by no-one" zombie state.
+ * One value, shared with WithdrawalsService: keeping them in lock-step
+ * prevents the "still reserved by no-one" zombie state.
  */
-const PENDING_PAYMENT_TTL_MINUTES = 30;
 
 const AUTO_REJECTION_REASON =
   'Auto-expired: payment confirmation was not received in time.';
@@ -48,54 +48,48 @@ export class WithdrawalsCleanupService {
   @Cron(CronExpression.EVERY_10_MINUTES, {
     name: 'withdrawals.expirePendingPayment',
   })
-  async expirePendingPayment(): Promise<void> {
+  async expirePendingPayment(): Promise<{ expired: number }> {
+    try {
+      return await this.expireBatch();
+    } catch (err) {
+      this.log.error('Withdrawal expiry job failed', err as Error);
+      return { expired: 0 };
+    }
+  }
+
+  /**
+   * At most BATCH of the oldest abandoned requests per run (INF-03). Each is
+   * expired by its own conditional update, so only the rows this run
+   * actually moved are notified: another instance, or a payment confirmed
+   * at the same moment, can't produce a second or a wrong notice.
+   */
+  private async expireBatch(): Promise<{ expired: number }> {
+    const BATCH = 500;
     const cutoff = new Date(
       Date.now() - PENDING_PAYMENT_TTL_MINUTES * 60 * 1000,
     );
-
-    // Pull the rows we're about to reject so we can:
-    //   - log a sample line per row (useful for spotting an over-reject bug)
-    //   - fire one notification per client per row
-    const expired = await this.prisma.withdrawal.findMany({
+    const due = await this.prisma.withdrawal.findMany({
       where: {
         status: WithdrawalStatus.PENDING_PAYMENT,
         createdAt: { lt: cutoff },
       },
-      select: {
-        id: true,
-        reference: true,
-        clientId: true,
-        tenantId: true,
-        quantity: true,
-        createdAt: true,
-      },
+      select: { id: true, reference: true, clientId: true, tenantId: true },
+      orderBy: { createdAt: 'asc' },
+      take: BATCH,
     });
+    if (due.length === 0) return { expired: 0 }; // the common case
 
-    if (expired.length === 0) return; // common case — quiet log
-
-    const result = await this.prisma.withdrawal.updateMany({
-      where: {
-        id: { in: expired.map((w) => w.id) },
-        // Re-check status in the update predicate so we never clobber a row
-        // that another path (confirmPayment, manual reject) moved out of
-        // PENDING_PAYMENT in the milliseconds between findMany and updateMany.
-        status: WithdrawalStatus.PENDING_PAYMENT,
-      },
-      data: {
-        status: WithdrawalStatus.REJECTED,
-        rejectionReason: AUTO_REJECTION_REASON,
-      },
-    });
-
-    this.log.log(
-      `expired ${result.count}/${expired.length} abandoned PENDING_PAYMENT withdrawal(s) ` +
-        `(cutoff=${cutoff.toISOString()}, TTL=${PENDING_PAYMENT_TTL_MINUTES}min)`,
-    );
-
-    // Best-effort client notifications. Done outside the updateMany on
-    // purpose: the row state-change is what matters; a notification miss
-    // doesn't corrupt anything. notifications.notifyUser swallows errors.
-    for (const w of expired) {
+    let expired = 0;
+    for (const w of due) {
+      const moved = await this.prisma.withdrawal.updateMany({
+        where: { id: w.id, status: WithdrawalStatus.PENDING_PAYMENT },
+        data: {
+          status: WithdrawalStatus.REJECTED,
+          rejectionReason: AUTO_REJECTION_REASON,
+        },
+      });
+      if (moved.count !== 1) continue;
+      expired += 1;
       void this.notifications.notifyUser(w.clientId, {
         tenantId: w.tenantId,
         type: 'WITHDRAWAL_REJECTED',
@@ -109,5 +103,10 @@ export class WithdrawalsCleanupService {
         data: { reason: AUTO_REJECTION_REASON, autoExpired: true },
       });
     }
+    this.log.log(
+      `expired ${expired}/${due.length} abandoned PENDING_PAYMENT withdrawal(s) ` +
+        `(cutoff=${cutoff.toISOString()}, TTL=${PENDING_PAYMENT_TTL_MINUTES}min)`,
+    );
+    return { expired };
   }
 }

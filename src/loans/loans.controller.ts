@@ -27,12 +27,14 @@ import {
   EditLoanDto,
   LoanCalculationResponseDto,
   LoanResponseDto,
+  RejectLoanDto,
 } from './dto/loans.dto';
 import { JwtAuthGuard } from '../auth/jwt.guard';
 import { RolesGuard } from '../auth/roles.guard';
 import { Roles } from '../auth/roles.decorator';
 import { CurrentUser } from '../common/decorators/user.decorator';
-import { ClientScopeId } from '../common/decorators/client-scope-id.decorator';
+import { ReadScope } from '../common/access-scope';
+import type { AccessScope } from '../common/access-scope';
 
 @ApiTags('Loans')
 @ApiBearerAuth()
@@ -72,6 +74,9 @@ export class LoansController {
   }
 
   @Post()
+  // Self-service only: the caller pledges their own receipt. Warehouse
+  // managers apply on a client's behalf through /manager/clients.
+  @Roles('CLIENT')
   @ApiOperation({
     summary: 'Create a new loan application — pledges the collateral receipt',
   })
@@ -106,20 +111,21 @@ export class LoansController {
   }
 
   @Post(':id/approve')
-  @Roles('TENANT_ADMIN', 'GLOBAL_ADMIN')
+  @Roles('TENANT_ADMIN')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Approve loan — moves PENDING → ACTIVE' })
   @ApiParam({ name: 'id' })
   @ApiResponse({ status: 200, type: LoanResponseDto })
   approveLoan(
     @CurrentUser('tenantId') tenantId: string,
+    @CurrentUser('id') userId: string,
     @Param('id') id: string,
   ) {
-    return this.loansService.approveLoan(tenantId, id);
+    return this.loansService.approveLoan(tenantId, id, userId);
   }
 
   @Post(':id/reject')
-  @Roles('TENANT_ADMIN', 'GLOBAL_ADMIN')
+  @Roles('TENANT_ADMIN')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary: 'Reject loan — returns pledged receipt to ACTIVE',
@@ -128,13 +134,15 @@ export class LoansController {
   @ApiResponse({ status: 200, type: LoanResponseDto })
   rejectLoan(
     @CurrentUser('tenantId') tenantId: string,
+    @CurrentUser('id') userId: string,
     @Param('id') id: string,
+    @Body() body: RejectLoanDto,
   ) {
-    return this.loansService.rejectLoan(tenantId, id);
+    return this.loansService.rejectLoan(tenantId, id, userId, body.reason);
   }
 
   @Post(':id/repay')
-  @Roles('TENANT_ADMIN', 'GLOBAL_ADMIN')
+  @Roles('TENANT_ADMIN')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary: 'Mark loan as repaid — releases the pledged receipt',
@@ -143,20 +151,23 @@ export class LoansController {
   @ApiResponse({ status: 200, type: LoanResponseDto })
   repayLoan(
     @CurrentUser('tenantId') tenantId: string,
+    @CurrentUser('id') userId: string,
     @Param('id') id: string,
   ) {
-    return this.loansService.repayLoan(tenantId, id);
+    return this.loansService.repayLoan(tenantId, id, userId);
   }
 
   @Get(':id')
-  @ApiOperation({ summary: 'Get loan details (own only if CLIENT)' })
+  @ApiOperation({
+    summary: "Get loan details: a client's own, or in a manager's warehouses",
+  })
   @ApiParam({ name: 'id' })
   @ApiResponse({ status: 200, type: LoanResponseDto })
   getLoanDetail(
     @CurrentUser('tenantId') tenantId: string,
-    @ClientScopeId() forClientId: string | undefined,
+    @ReadScope() scope: AccessScope,
     @Param('id') id: string,
   ) {
-    return this.loansService.getLoanDetail(tenantId, id, forClientId);
+    return this.loansService.getLoanDetail(tenantId, id, scope);
   }
 }

@@ -11,6 +11,7 @@ import {
   IsEnum,
   IsBoolean,
   ValidateNested,
+  IsEmpty,
 } from 'class-validator';
 
 export enum ManagerGender {
@@ -160,6 +161,18 @@ export class UpdateManagerDto {
   @ValidateNested()
   @Type(() => AccountSetupDto)
   accountSetup?: AccountSetupDto;
+
+  /**
+   * Not editable here (FLOW-14): it used to be dropped silently while the
+   * form said "saved". Change warehouses with POST
+   * /admin/managers/:id/assign-warehouses and DELETE
+   * /admin/managers/:id/warehouses/:warehouseId.
+   */
+  @IsEmpty({
+    message:
+      'warehouseIds cannot be changed here; use POST /admin/managers/:id/assign-warehouses and DELETE /admin/managers/:id/warehouses/:warehouseId',
+  })
+  warehouseIds?: never;
 }
 
 export class AssignWarehousesDto {

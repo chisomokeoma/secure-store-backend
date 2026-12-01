@@ -8,6 +8,7 @@ import {
   TenantStatus,
 } from '@prisma/client';
 import { sumInMt } from '../common/unit-conversion';
+import { DEPOSIT_ROOT } from '../inventory/inventory.types';
 
 /**
  * Global Admin platform-wide aggregations. Powers three FE surfaces:
@@ -105,7 +106,7 @@ export class AdminOverviewService {
       }),
       this.prisma.receipt.count({
         where: {
-          parentReceiptId: null,
+          ...DEPOSIT_ROOT,
           createdAt: { gte: monthStart },
         },
       }),
@@ -134,10 +135,16 @@ export class AdminOverviewService {
     }
     let totalLienedValue = new Prisma.Decimal(0);
     let currency = 'NGN';
+    // MT-01: liens with no reference price add nothing to the value, so say
+    // how many there are rather than let a low total pass as real.
+    let unpricedLiens = 0;
     for (const l of activeLiens) {
       const key = `${l.receipt.tenantId}::${l.receipt.commodityId}`;
       const p = priceMap.get(key);
-      if (!p) continue;
+      if (!p) {
+        unpricedLiens++;
+        continue;
+      }
       totalLienedValue = totalLienedValue.add(
         p.pricePerUnit.mul(l.remainingQuantity),
       );
@@ -161,6 +168,7 @@ export class AdminOverviewService {
         totalLienedValue: totalLienedValue.toFixed(2),
         currency,
         activeLiens: activeLiens.length,
+        unpricedLiens,
       },
       receipts: {
         active: activeReceipts,
@@ -197,7 +205,7 @@ export class AdminOverviewService {
     const [receipts, pledges, liens] = await Promise.all([
       this.prisma.receipt.findMany({
         where: {
-          parentReceiptId: null,
+          ...DEPOSIT_ROOT,
           createdAt: { gte: rangeStart },
         },
         select: { createdAt: true },

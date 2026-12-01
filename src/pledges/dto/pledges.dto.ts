@@ -16,16 +16,17 @@ import {
  * returns financiers with an ACTIVE WarehouseLink to the receipt's
  * warehouse.
  *
- * `quantity` — decimal string in the receipt's unit. Regex allows up
- * to 4 decimal places to match the schema's Decimal(20,4).
+ * `quantity` — decimal string in the receipt's unit, at most 3 decimal
+ * places: receipts are stored as Decimal(18,3), and a finer quantity
+ * would be rounded differently in each child receipt (INT-03).
  */
 export class CreatePledgeDto {
   @IsUUID() receiptId!: string;
   @IsUUID() financierId!: string;
 
   @IsString()
-  @Matches(/^\d+(\.\d{1,4})?$/, {
-    message: 'quantity must be a positive decimal (up to 4 places)',
+  @Matches(/^\d+(\.\d{1,3})?$/, {
+    message: 'quantity must be a positive decimal (up to 3 places)',
   })
   quantity!: string;
 
@@ -34,6 +35,11 @@ export class CreatePledgeDto {
   @MinLength(1)
   @MaxLength(500)
   note?: string;
+
+  // Step-up when the client has 2FA on: their PIN and a LOAN-purpose OTP,
+  // as for the other financing actions (AZ-09).
+  @IsOptional() @IsString() pin?: string;
+  @IsOptional() @IsString() otp?: string;
 }
 
 /**

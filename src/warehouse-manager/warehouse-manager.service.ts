@@ -1,13 +1,16 @@
 import {
   Injectable,
+  Logger,
   NotFoundException,
   BadRequestException,
   ForbiddenException,
   ConflictException,
 } from '@nestjs/common';
-import { createHash, randomUUID, randomInt } from 'node:crypto';
-import * as bcrypt from 'bcrypt';
+import { createHash, randomUUID } from 'node:crypto';
 import { PrismaService } from '../prisma/prisma.service';
+import { toNum } from '../common/decimal';
+import { onBehalfBinding } from '../security/otp-binding';
+import { WAREHOUSE_PUBLIC_SELECT } from '../common/projections';
 import { InventoryLedgerService } from '../inventory/inventory-ledger.service';
 import { InventoryQueryService } from '../inventory/inventory-query.service';
 import {
@@ -15,6 +18,10 @@ import {
   statusesForGroup,
   deriveGroup,
   HELD_STATUSES,
+  assertQuantityForUnit,
+  DEPOSIT_ROOT,
+  IN_WAREHOUSE_STATUSES,
+  PLEDGED_STATUSES,
 } from '../inventory/inventory.types';
 import { Prisma, ReceiptStatus, TxnType, WithdrawalStatus } from '@prisma/client';
 
@@ -28,13 +35,21 @@ export type EditableDepositReceipt = Prisma.ReceiptGetPayload<{
 }>;
 import { scoreSample } from '../grading/grading.scorer';
 import { WarehouseScopeService } from './warehouse-scope.service';
+import { depositDateFrom } from './deposit-date';
+import { rangeEnd, rangeStart } from '../common/business-day';
+import { maskTail, withoutMasked } from '../common/mask';
+import { contains, searchWords } from '../common/pagination';
+import { PasswordLinksService } from '../password-links/password-links.service';
 import { WithdrawalsService } from '../withdrawals/withdrawals.service';
 import { LoansService } from '../loans/loans.service';
 import { TradesService } from '../trades/trades.service';
-import { StorageFeesService } from '../storage-fees/storage-fees.service';
+import {
+  assertPriceable,
+  measureOf,
+  StorageFeesService,
+} from '../storage-fees/storage-fees.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { SecurityService } from '../security/security.service';
-import { EmailService } from '../email/email.service';
 import { StorageService } from '../storage/storage.service';
 import { TransactionOtpPurpose } from '@prisma/client';
 import { CreateWithdrawalDto } from '../withdrawals/dto/withdrawals.dto';
@@ -42,6 +57,7 @@ import { CreateLoanDto } from '../loans/dto/loans.dto';
 import {
   CreateClientDto,
   UpdateClientDto,
+  EditDirectorDto,
   CreateDepositDto,
   EditDepositDto,
   PreviewGradingDto,
@@ -49,10 +65,141 @@ import {
   MovementGranularity,
 } from './dto/wm.dto';
 
-const ADMIN_ROLES = ['TENANT_ADMIN', 'GLOBAL_ADMIN'];
+// Global admins don't operate a tenant (decision D-7).
+const ADMIN_ROLES = ['TENANT_ADMIN'];
+
+/** A unit as the depositor's code email writes it. */
+function unitLabel(unit: string): { one: string; many: string } {
+  const labels: Record<string, { one: string; many: string }> = {
+    METRIC_TON: { one: 'tonne', many: 'tonnes' },
+    KILOGRAM: { one: 'kg', many: 'kg' },
+    BAG: { one: 'bag', many: 'bags' },
+    UNIT: { one: 'unit', many: 'units' },
+    LITRE: { one: 'litre', many: 'litres' },
+    METER: { one: 'metre', many: 'metres' },
+  };
+  return labels[unit] ?? { one: unit, many: unit };
+}
+
+/** Naira, to kobo, as the depositor's code email writes it. */
+function naira(value: Prisma.Decimal | number) {
+  return `₦${Number(value).toLocaleString('en-NG', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
+}
+
+/**
+ * A deposit, or an edit to one, whose measurements fail grading: refused
+ * with the parameters that failed, by name, for the form to point at.
+ */
+/** What an attach answers with: the client, the warehouse, who attached. */
+const ATTACHMENT_INCLUDE = {
+  client: {
+    select: {
+      id: true,
+      firstName: true,
+      lastName: true,
+      clientProfile: {
+        select: { clientCode: true, type: true },
+      },
+    },
+  },
+  warehouse: {
+    select: { id: true, name: true, code: true },
+  },
+  attachedBy: {
+    select: { id: true, firstName: true, lastName: true, managerCode: true },
+  },
+} satisfies Prisma.ClientWarehouseAttachmentInclude;
+
+function gradingFailed(failingParameters: string[] | undefined) {
+  const failing = failingParameters ?? [];
+  return new BadRequestException({
+    code: 'DEPOSIT_FAILS_GRADING',
+    message: `The measurements fail grading, so the commodity can't be deposited. Failing: ${failing.join(', ')}`,
+    failingParameters: failing,
+  });
+}
+
+/** A client's bank details and next of kin, audited by name (AUD-01). */
+const BANK_FIELDS = [
+  'bankAccountName',
+  'bankAccountNumber',
+  'bankName',
+] as const;
+const NOK_FIELDS = [
+  'nokFullName',
+  'nokAddress',
+  'nokPhone',
+  'nokEmail',
+  'nokRelationship',
+] as const;
+
+/**
+ * The director fields an edit sends, for Prisma `data`, field by field (a
+ * request body is never spread into `data`). Unsent fields are left out.
+ */
+function directorFields(d: EditDirectorDto) {
+  const date = (v?: string) => (v ? new Date(v) : null);
+  return {
+    ...(d.firstName !== undefined && { firstName: d.firstName }),
+    ...(d.lastName !== undefined && { lastName: d.lastName }),
+    ...(d.otherNames !== undefined && { otherNames: d.otherNames }),
+    ...(d.designation !== undefined && { designation: d.designation }),
+    ...(d.residentialAddress !== undefined && {
+      residentialAddress: d.residentialAddress,
+    }),
+    ...(d.phoneNumber !== undefined && { phoneNumber: d.phoneNumber }),
+    ...(d.email !== undefined && { email: d.email }),
+    ...(d.mothersMaidenName !== undefined && {
+      mothersMaidenName: d.mothersMaidenName,
+    }),
+    ...(d.gender !== undefined && { gender: d.gender }),
+    ...(d.dateOfBirth !== undefined && { dateOfBirth: date(d.dateOfBirth) }),
+    ...(d.nationality !== undefined && { nationality: d.nationality }),
+    ...(d.stateOfOrigin !== undefined && { stateOfOrigin: d.stateOfOrigin }),
+    ...(d.maritalStatus !== undefined && { maritalStatus: d.maritalStatus }),
+    ...(d.bvn !== undefined && { bvn: d.bvn }),
+    ...(d.nin !== undefined && { nin: d.nin }),
+    ...(d.idType !== undefined && { idType: d.idType }),
+    ...(d.idNumber !== undefined && { idNumber: d.idNumber }),
+    ...(d.idIssueDate !== undefined && { idIssueDate: date(d.idIssueDate) }),
+    ...(d.idExpiryDate !== undefined && {
+      idExpiryDate: date(d.idExpiryDate),
+    }),
+  };
+}
+
+/** Filters shared by the transaction list and its export. */
+export interface TransactionListFilters {
+  type?: string;
+  search?: string;
+  clientId?: string;
+  warehouseId?: string;
+  fromDate?: string | Date;
+  toDate?: string | Date;
+}
+
+/** The columns of the staff transaction CSV exports, in order. */
+export const TRANSACTION_CSV_COLUMNS = [
+  'id',
+  'type',
+  'reference',
+  'status',
+  'clientName',
+  'commodity',
+  'quantity',
+  'unit',
+  'warehouseName',
+  'receiptNumber',
+  'date',
+].map((h) => ({ header: h, value: (row: any) => row[h] }));
 
 @Injectable()
 export class WarehouseManagerService {
+  private readonly log = new Logger(WarehouseManagerService.name);
+
   constructor(
     private prisma: PrismaService,
     private ledger: InventoryLedgerService,
@@ -64,8 +211,8 @@ export class WarehouseManagerService {
     private storageFees: StorageFeesService,
     private notifications: NotificationsService,
     private security: SecurityService,
-    private email: EmailService,
     private storage: StorageService,
+    private links: PasswordLinksService,
   ) {}
 
   // ── helpers ───────────────────────────────────────────────────────────────
@@ -83,20 +230,38 @@ export class WarehouseManagerService {
     throw new ConflictException('Cannot generate a unique login email');
   }
 
-  private generateTempPassword() {
-    const sets = ['ABCDEFGHJKLMNPQRSTUVWXYZ', 'abcdefghjkmnpqrstuvwxyz', '23456789', '!@#$%&'];
-    const all = sets.join('');
-    const pick = (s: string) => s[randomInt(s.length)];
-    return (
-      sets.map(pick).join('') +
-      Array.from({ length: 8 }, () => pick(all)).join('')
-    );
+  /**
+   * Next client code for this organisation: CLT-<year>-<n>, one above the
+   * highest already issued this year (a count would reuse numbers after a
+   * deletion). Codes are unique per tenant (FLOW-01); two registrations at
+   * the same moment can still pick the same number, which
+   * withClientCodeRetry resolves.
+   */
+  private async nextClientCode(db: Prisma.TransactionClient, tenantId: string) {
+    const prefix = `CLT-${new Date().getFullYear()}-`;
+    const rows = await db.$queryRaw<{ n: number | null }[]>`
+      SELECT MAX(CAST(substring(client_code FROM char_length(${prefix}) + 1) AS integer)) AS n
+        FROM client_profiles
+       WHERE tenant_id = ${tenantId}
+         AND client_code LIKE ${prefix} || '%'
+         AND substring(client_code FROM char_length(${prefix}) + 1) ~ '^[0-9]+$'`;
+    const next = Number(rows[0]?.n ?? 0) + 1;
+    return `${prefix}${String(next).padStart(4, '0')}`;
   }
 
-  private async generateClientCode(tenantId: string) {
-    const year = new Date().getFullYear();
-    const n = await this.prisma.clientProfile.count({ where: { tenantId } });
-    return `CLT-${year}-${String(n + 1).padStart(4, '0')}`;
+  /** Re-run `create` when it loses a race for the same client code. */
+  private async withClientCodeRetry<T>(create: () => Promise<T>): Promise<T> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await create();
+      } catch (e) {
+        const clash =
+          e instanceof Prisma.PrismaClientKnownRequestError &&
+          e.code === 'P2002' &&
+          /client_?code/i.test(JSON.stringify(e.meta ?? {}));
+        if (!clash || attempt >= 5) throw e;
+      }
+    }
   }
 
   private async assertWarehouseScope(
@@ -147,6 +312,15 @@ export class WarehouseManagerService {
     managerUserId: string,
     dto: CreateClientDto,
   ) {
+    // The client sets their own password from an emailed link (SEC-09),
+    // so they need an address of their own.
+    if (!dto.email?.trim()) {
+      throw new BadRequestException({
+        code: 'CONTACT_EMAIL_REQUIRED',
+        message:
+          'An email address is needed: the client sets their password from a link sent there.',
+      });
+    }
     const role = await this.prisma.role.findUnique({
       where: { name: 'CLIENT' },
     });
@@ -185,9 +359,8 @@ export class WarehouseManagerService {
     // ORGANIZATION clients the rep's first/last name drives the login —
     // matches the INDIVIDUAL pattern so downstream code doesn't branch.
     const email = await this.deriveLoginEmail(dto.firstName, dto.lastName);
-    const tempPassword = this.generateTempPassword();
-    const passwordHash = await bcrypt.hash(tempPassword, 10);
-    const clientCode = await this.generateClientCode(tenantId);
+    // Nobody knows this password: the client sets theirs from the invite.
+    const passwordHash = await this.links.unknowablePasswordHash();
 
     // Dedup the focus ids on the way in (DTO already enforces uniqueness,
     // but we belt-and-braces); validate they belong to this tenant before
@@ -252,174 +425,178 @@ export class WarehouseManagerService {
       ...documents.map((d) => d.url),
     ]);
 
-    const profile = await this.prisma.$transaction(async (tx) => {
-      const user = await tx.user.create({
-        data: {
-          email,
-          contactEmail: dto.email ?? null,
-          password: passwordHash,
-          firstName: dto.firstName,
-          lastName: dto.lastName,
-          tenantId,
-          phoneNumber: dto.phoneNumber,
-          gender: dto.gender,
-          dateOfBirth: dto.dateOfBirth ? new Date(dto.dateOfBirth) : null,
-          residentialAddress: dto.residentialAddress,
-          profilePhotoUrl: dto.profilePhotoUrl,
-          roles: { create: { roleId: role.id } },
-        },
-      });
-      const newProfile = await tx.clientProfile.create({
-        data: {
-          userId: user.id,
-          tenantId,
-          clientCode,
-          mode,
-          type: dto.type ?? (mode === 'ORGANIZATION' ? 'COMPANY' : 'FARMER'),
-          occupation: dto.occupation,
-          description: dto.description,
-          nationality: dto.nationality,
-          stateOfOrigin: dto.stateOfOrigin,
-          lga: dto.lga,
-          nationalId: dto.nationalId,
-          nin: dto.nin,
-          bvn: dto.bvn,
-          profilePhotoUrl: dto.profilePhotoUrl,
-          idDocumentUrl: dto.idDocumentUrl,
-          bankAccountName: dto.bankAccountName,
-          bankAccountNumber: dto.bankAccountNumber,
-          bankName: dto.bankName,
-          nokFullName: dto.nokFullName,
-          nokAddress: dto.nokAddress,
-          nokPhone: dto.nokPhone,
-          nokEmail: dto.nokEmail,
-          nokRelationship: dto.nokRelationship,
-          registeredByManagerId: managerUserId,
-
-          // Organisation block (nullable when INDIVIDUAL).
-          rcNumber: dto.rcNumber,
-          companyName: dto.companyName,
-          companyCategory: dto.companyCategory,
-          companyCategoryOther: dto.companyCategoryOther,
-          dateOfIncorporation: dto.dateOfIncorporation
-            ? new Date(dto.dateOfIncorporation)
-            : null,
-          natureOfBusiness: dto.natureOfBusiness,
-          sectorIndustry: dto.sectorIndustry,
-          businessAddress: dto.businessAddress,
-          tin: dto.tin,
-
-          // Authorised-rep / extended KYC.
-          representativeDesignation: dto.representativeDesignation,
-          otherNames: dto.otherNames,
-          mothersMaidenName: dto.mothersMaidenName,
-          maritalStatus: dto.maritalStatus,
-          idType: dto.idType,
-          idNumber: dto.idNumber,
-          idIssueDate: dto.idIssueDate ? new Date(dto.idIssueDate) : null,
-          idExpiryDate: dto.idExpiryDate ? new Date(dto.idExpiryDate) : null,
-
-          focusCommodities: focusIds.length
-            ? {
-                create: focusIds.map((commodityId) => ({
-                  tenantId,
-                  commodityId,
-                })),
-              }
-            : undefined,
-        },
-        include: {
-          user: { select: { id: true, email: true } },
-          focusCommodities: {
-            include: { commodity: { select: { id: true, name: true } } },
-          },
-        },
-      });
-
-      // Insert directors and map FE refs → created ids. The map is consumed
-      // by the document loop below to resolve DIRECTOR-scoped scopeRefIds.
-      const refToId = new Map<string, string>();
-      for (const d of directors) {
-        const created = await tx.clientDirector.create({
+    const profile = await this.withClientCodeRetry(() =>
+      this.prisma.$transaction(async (tx) => {
+        const clientCode = await this.nextClientCode(tx, tenantId);
+        const user = await tx.user.create({
           data: {
+            email,
+            contactEmail: dto.email ?? null,
+            password: passwordHash,
+            firstName: dto.firstName,
+            lastName: dto.lastName,
             tenantId,
-            clientProfileId: newProfile.id,
-            firstName: d.firstName,
-            lastName: d.lastName,
-            otherNames: d.otherNames,
-            designation: d.designation,
-            residentialAddress: d.residentialAddress,
-            phoneNumber: d.phoneNumber,
-            email: d.email,
-            mothersMaidenName: d.mothersMaidenName,
-            gender: d.gender,
-            dateOfBirth: d.dateOfBirth ? new Date(d.dateOfBirth) : null,
-            nationality: d.nationality,
-            stateOfOrigin: d.stateOfOrigin,
-            maritalStatus: d.maritalStatus,
-            bvn: d.bvn,
-            nin: d.nin,
-            idType: d.idType,
-            idNumber: d.idNumber,
-            idIssueDate: d.idIssueDate ? new Date(d.idIssueDate) : null,
-            idExpiryDate: d.idExpiryDate ? new Date(d.idExpiryDate) : null,
+            phoneNumber: dto.phoneNumber,
+            gender: dto.gender,
+            dateOfBirth: dto.dateOfBirth ? new Date(dto.dateOfBirth) : null,
+            residentialAddress: dto.residentialAddress,
+            profilePhotoUrl: dto.profilePhotoUrl,
+            roles: { create: { roleId: role.id } },
           },
         });
-        if (d.ref) refToId.set(d.ref, created.id);
-      }
-
-      // Insert documents. DIRECTOR-scoped docs resolve their `scopeRefId`
-      // from the ref→id map; COMPANY/REPRESENTATIVE docs leave it null.
-      if (documents.length) {
-        await tx.clientDocument.createMany({
-          data: documents.map((doc) => ({
+        const newProfile = await tx.clientProfile.create({
+          data: {
+            userId: user.id,
             tenantId,
-            clientProfileId: newProfile.id,
-            type: doc.type,
-            scope: doc.scope,
-            scopeRefId:
-              doc.scope === 'DIRECTOR' && doc.directorRef
-                ? refToId.get(doc.directorRef)!
-                : null,
-            url: doc.url,
-            fileName: doc.fileName,
-            fileSize: doc.fileSize,
-            mimeType: doc.mimeType,
-          })),
+            clientCode,
+            mode,
+            type: dto.type ?? (mode === 'ORGANIZATION' ? 'COMPANY' : 'FARMER'),
+            occupation: dto.occupation,
+            description: dto.description,
+            nationality: dto.nationality,
+            stateOfOrigin: dto.stateOfOrigin,
+            lga: dto.lga,
+            nationalId: dto.nationalId,
+            nin: dto.nin,
+            bvn: dto.bvn,
+            profilePhotoUrl: dto.profilePhotoUrl,
+            idDocumentUrl: dto.idDocumentUrl,
+            bankAccountName: dto.bankAccountName,
+            bankAccountNumber: dto.bankAccountNumber,
+            bankName: dto.bankName,
+            nokFullName: dto.nokFullName,
+            nokAddress: dto.nokAddress,
+            nokPhone: dto.nokPhone,
+            nokEmail: dto.nokEmail,
+            nokRelationship: dto.nokRelationship,
+            registeredByManagerId: managerUserId,
+
+            // Organisation block (nullable when INDIVIDUAL).
+            rcNumber: dto.rcNumber,
+            companyName: dto.companyName,
+            companyCategory: dto.companyCategory,
+            companyCategoryOther: dto.companyCategoryOther,
+            dateOfIncorporation: dto.dateOfIncorporation
+              ? new Date(dto.dateOfIncorporation)
+              : null,
+            natureOfBusiness: dto.natureOfBusiness,
+            sectorIndustry: dto.sectorIndustry,
+            businessAddress: dto.businessAddress,
+            tin: dto.tin,
+
+            // Authorised-rep / extended KYC.
+            representativeDesignation: dto.representativeDesignation,
+            otherNames: dto.otherNames,
+            mothersMaidenName: dto.mothersMaidenName,
+            maritalStatus: dto.maritalStatus,
+            idType: dto.idType,
+            idNumber: dto.idNumber,
+            idIssueDate: dto.idIssueDate ? new Date(dto.idIssueDate) : null,
+            idExpiryDate: dto.idExpiryDate ? new Date(dto.idExpiryDate) : null,
+
+            focusCommodities: focusIds.length
+              ? {
+                  create: focusIds.map((commodityId) => ({
+                    tenantId,
+                    commodityId,
+                  })),
+                }
+              : undefined,
+          },
+          include: {
+            user: { select: { id: true, email: true } },
+            focusCommodities: {
+              include: { commodity: { select: { id: true, name: true } } },
+            },
+          },
         });
-      }
 
-      return newProfile;
-    });
+        // Insert directors and map FE refs → created ids. The map is consumed
+        // by the document loop below to resolve DIRECTOR-scoped scopeRefIds.
+        const refToId = new Map<string, string>();
+        for (const d of directors) {
+          const created = await tx.clientDirector.create({
+            data: {
+              tenantId,
+              clientProfileId: newProfile.id,
+              firstName: d.firstName,
+              lastName: d.lastName,
+              otherNames: d.otherNames,
+              designation: d.designation,
+              residentialAddress: d.residentialAddress,
+              phoneNumber: d.phoneNumber,
+              email: d.email,
+              mothersMaidenName: d.mothersMaidenName,
+              gender: d.gender,
+              dateOfBirth: d.dateOfBirth ? new Date(d.dateOfBirth) : null,
+              nationality: d.nationality,
+              stateOfOrigin: d.stateOfOrigin,
+              maritalStatus: d.maritalStatus,
+              bvn: d.bvn,
+              nin: d.nin,
+              idType: d.idType,
+              idNumber: d.idNumber,
+              idIssueDate: d.idIssueDate ? new Date(d.idIssueDate) : null,
+              idExpiryDate: d.idExpiryDate ? new Date(d.idExpiryDate) : null,
+            },
+          });
+          if (d.ref) refToId.set(d.ref, created.id);
+        }
 
-    // ── Welcome email + notifications (best-effort; never blocks the response)
-    // The welcome email carries the login alias + temp password to the
-    // client's REAL inbox — so the credentials reach them directly without
-    // the WM having to relay them over insecure channels (WhatsApp, voice,
-    // sticky note). This also establishes that SecureStore mail will come
-    // from this sender, which matters when we then ask them to verify a
-    // password change via OTP delivered to the same inbox.
+        // Insert documents. DIRECTOR-scoped docs resolve their `scopeRefId`
+        // from the ref→id map; COMPANY/REPRESENTATIVE docs leave it null.
+        if (documents.length) {
+          await tx.clientDocument.createMany({
+            data: documents.map((doc) => ({
+              tenantId,
+              clientProfileId: newProfile.id,
+              type: doc.type,
+              scope: doc.scope,
+              scopeRefId:
+                doc.scope === 'DIRECTOR' && doc.directorRef
+                  ? refToId.get(doc.directorRef)!
+                  : null,
+              url: doc.url,
+              fileName: doc.fileName,
+              fileSize: doc.fileSize,
+              mimeType: doc.mimeType,
+            })),
+          });
+        }
+
+        return newProfile;
+      }),
+    );
+
+    // ── Invite + notifications. The invite takes the client's own inbox
+    // a link to set their password (SEC-09): nobody else ever knows it, and
+    // nothing has to be relayed over WhatsApp or a sticky note. A failed
+    // send leaves the account; the manager can send another link.
     const clientName = `${dto.firstName} ${dto.lastName}`;
-    if (dto.email) {
-      const signInUrl =
-        (process.env.FRONTEND_URL ?? 'http://localhost:3001').replace(
-          /\/+$/,
-          '',
-        ) + '/login';
-      void this.email.sendWelcomeEmail({
-        to: dto.email,
-        firstName: dto.firstName,
-        loginEmail: email,
-        tempPassword,
-        clientCode: profile.clientCode,
-        signInUrl,
+    const invite = await this.links
+      .sendInvite(
+        {
+          id: profile.userId,
+          email,
+          contactEmail: dto.email,
+          firstName: dto.firstName,
+        },
+        {
+          invitedBy: 'Your warehouse manager',
+          reference: { label: 'Client ID', value: profile.clientCode },
+        },
+      )
+      .catch((err: Error) => {
+        this.log.warn(
+          `Invite for client ${profile.userId} was not sent: ${err.message}`,
+        );
+        return null;
       });
-    }
     void this.notifications.notifyUser(profile.userId, {
       tenantId,
       type: 'CLIENT_CREDENTIALS_ISSUED',
       title: 'Welcome — your SecureStore account is live',
-      body: `Your warehouse ID ${profile.clientCode} has been issued. Sign in with ${email}.`,
+      body: `Your warehouse ID ${profile.clientCode} has been issued. Sign in with ${email}, once you've set your password from the email we sent.`,
       relatedEntityType: 'client',
       relatedEntityId: profile.userId,
     });
@@ -452,7 +629,111 @@ export class WarehouseManagerService {
           }
         : {}),
       focusCommodities: profile.focusCommodities.map((f) => f.commodity),
-      credentials: { email, tempPassword }, // shown ONCE
+      credentials: { email },
+      // Where the link to set a password went; null if it couldn't be sent
+      // (send another with POST /manager/clients/:id/password-link).
+      invite,
+    };
+  }
+
+  /**
+   * Sends a client in the caller's scope a link to set their password: an
+   * invite if they've never signed in, else a reset (SEC-09). Audited.
+   */
+  async sendClientPasswordLink(
+    tenantId: string,
+    clientUserId: string,
+    managerUserId: string,
+  ) {
+    const scopeWhere = await this.clientScopeWhere(tenantId, managerUserId);
+    const profile = await this.prisma.clientProfile.findFirst({
+      where: { tenantId, userId: clientUserId, ...(scopeWhere ?? {}) },
+      select: {
+        clientCode: true,
+        user: {
+          select: {
+            id: true,
+            email: true,
+            contactEmail: true,
+            firstName: true,
+            lastName: true,
+            status: true,
+            lastLoginAt: true,
+          },
+        },
+      },
+    });
+    if (!profile) throw new NotFoundException('Client not found');
+    if (profile.user.status !== 'ACTIVE') {
+      throw new BadRequestException({
+        code: 'USER_INACTIVE',
+        message: "This client's account is not active.",
+      });
+    }
+    const sent = await this.links.sendFromAdmin(profile.user, {
+      invitedBy: 'Your warehouse manager',
+      reference: { label: 'Client ID', value: profile.clientCode },
+    });
+    await this.prisma.activityLog.create({
+      data: {
+        tenantId,
+        userId: managerUserId,
+        action: 'client.password_link_sent',
+        entityType: 'USER',
+        entityId: profile.user.id,
+        description: `A link to set a password was sent to ${profile.user.firstName} ${profile.user.lastName}`,
+        metadata: { purpose: sent.purpose } as Prisma.InputJsonValue,
+      },
+    });
+    return { passwordLink: sent };
+  }
+
+  /**
+   * The client's identifiers in full, for the edit form (B-12): the detail
+   * masks them. Same scope as the detail; every read is audited.
+   */
+  async getClientKyc(
+    tenantId: string,
+    clientUserId: string,
+    managerUserId: string,
+  ) {
+    const scopeWhere = await this.clientScopeWhere(tenantId, managerUserId);
+    const profile = await this.prisma.clientProfile.findFirst({
+      where: { tenantId, userId: clientUserId, ...(scopeWhere ?? {}) },
+      select: {
+        clientCode: true,
+        nationalId: true,
+        bankAccountNumber: true,
+        idNumber: true,
+        mothersMaidenName: true,
+        directors: {
+          select: {
+            id: true,
+            bvn: true,
+            nin: true,
+            idNumber: true,
+            mothersMaidenName: true,
+          },
+        },
+      },
+    });
+    if (!profile) throw new NotFoundException('Client not found');
+    await this.prisma.activityLog.create({
+      data: {
+        tenantId,
+        userId: managerUserId,
+        action: 'client.kyc_viewed',
+        entityType: 'USER',
+        entityId: clientUserId,
+        description: `The identifiers of client ${profile.clientCode} were viewed`,
+      },
+    });
+    return {
+      nationalId: profile.nationalId,
+      bankAccountNumber: profile.bankAccountNumber,
+      idNumber: profile.idNumber,
+      mothersMaidenName: profile.mothersMaidenName,
+      directors: profile.directors,
     };
   }
 
@@ -584,12 +865,8 @@ export class WarehouseManagerService {
   //
   // In-memory rate-limit bucket for the lookup endpoint. Structure:
   //   Map<managerUserId, number[]>  → sorted list of recent lookup timestamps.
-  // Every lookup pushes now(); pruning drops anything > 60s old before the
-  // length check. Per-instance memory (fine on single-instance Render Free;
-  // for horizontal scale swap to a Redis-backed sliding window — the
-  // interface here can stay the same).
-  private readonly lookupBuckets = new Map<string, number[]>();
-  private static readonly LOOKUP_RATE_LIMIT_PER_MIN = 10;
+  // Lookups are rate-limited per manager on the route (IDENTITY_LOOKUP in
+  // common/throttling/limits.ts), in Redis so it holds across instances.
   private static readonly LOOKUP_TIMING_FLOOR_MS = 200;
 
   /**
@@ -634,20 +911,6 @@ export class WarehouseManagerService {
         'Identifier must be between 6 and 32 characters',
       );
     }
-
-    // Rate-limit check — done BEFORE the DB query so a spamming client
-    // can't cause database load. Uses in-memory sliding window.
-    const now = Date.now();
-    const windowStart = now - 60_000;
-    const bucket = this.lookupBuckets.get(managerUserId) ?? [];
-    const recent = bucket.filter((t) => t >= windowStart);
-    if (recent.length >= WarehouseManagerService.LOOKUP_RATE_LIMIT_PER_MIN) {
-      throw new ForbiddenException(
-        'Too many lookups. Please wait a minute before trying again.',
-      );
-    }
-    recent.push(now);
-    this.lookupBuckets.set(managerUserId, recent);
 
     // Do the actual lookup + audit write + timing floor in parallel. The
     // sleep guarantees a minimum wall-clock response time so hits and
@@ -881,33 +1144,49 @@ export class WarehouseManagerService {
       });
     }
 
-    return this.prisma.clientWarehouseAttachment.create({
-      data: {
-        tenantId,
-        clientId: clientUserId,
-        warehouseId,
-        attachedById: managerUserId,
-        reason: reason ?? null,
-      },
-      include: {
-        client: {
-          select: {
-            id: true,
-            firstName: true,
-            lastName: true,
-            clientProfile: {
-              select: { clientCode: true, type: true },
-            },
-          },
-        },
-        warehouse: {
-          select: { id: true, name: true, code: true },
-        },
-        attachedBy: {
-          select: { id: true, firstName: true, lastName: true, managerCode: true },
-        },
-      },
+    // The client's record opens to this warehouse's managers: recorded,
+    // with the attachment, and the client is told (B-13).
+    const warehouse = await this.prisma.warehouse.findUniqueOrThrow({
+      where: { id: warehouseId },
+      select: { name: true },
     });
+    const attachment = await this.prisma.$transaction(async (tx) => {
+      const created = await tx.clientWarehouseAttachment.create({
+        data: {
+          tenantId,
+          clientId: clientUserId,
+          warehouseId,
+          attachedById: managerUserId,
+          reason: reason ?? null,
+        },
+        include: ATTACHMENT_INCLUDE,
+      });
+      await tx.activityLog.create({
+        data: {
+          tenantId,
+          userId: managerUserId,
+          action: 'client.attached',
+          entityType: 'USER',
+          entityId: clientUserId,
+          description: `Client ${profile.clientCode} was added to ${warehouse.name}`,
+          metadata: {
+            warehouseId,
+            attachmentId: created.id,
+            reason: reason ?? null,
+          } as Prisma.InputJsonValue,
+        },
+      });
+      return created;
+    });
+    void this.notifications.notifyUser(clientUserId, {
+      tenantId,
+      type: 'CLIENT_ATTACHED',
+      title: `Your account was added at ${warehouse.name}`,
+      body: `Managers at ${warehouse.name} can now see your details and record deposits for you. If you didn't expect this, contact your warehouse.`,
+      relatedEntityType: 'client',
+      relatedEntityId: clientUserId,
+    });
+    return attachment;
   }
 
   /**
@@ -966,13 +1245,14 @@ export class WarehouseManagerService {
     const AND: any[] = [];
     const scopeWhere = await this.clientScopeWhere(tenantId, managerUserId);
     if (scopeWhere) AND.push(scopeWhere);
-    if (query.search) {
+    // Every typed word must match one of the fields ("Ada Obi", R-24).
+    for (const w of searchWords(query.search)) {
       AND.push({
         OR: [
-          { clientCode: { contains: query.search, mode: 'insensitive' } },
-          { user: { firstName: { contains: query.search, mode: 'insensitive' } } },
-          { user: { lastName: { contains: query.search, mode: 'insensitive' } } },
-          { user: { email: { contains: query.search, mode: 'insensitive' } } },
+          { clientCode: contains(w) },
+          { user: { firstName: contains(w) } },
+          { user: { lastName: contains(w) } },
+          { user: { email: contains(w) } },
         ],
       });
     }
@@ -1054,7 +1334,7 @@ export class WarehouseManagerService {
         where: {
           tenantId,
           clientId: { in: clientIds },
-          parentReceiptId: null,
+          ...DEPOSIT_ROOT,
           ...whR,
         },
         _max: { dateOfDeposit: true },
@@ -1073,7 +1353,11 @@ export class WarehouseManagerService {
           quantity: true,
           dateOfDeposit: true,
           commodity: {
-            select: { unitOfMeasure: true, standardBagWeightKg: true },
+            select: {
+              unitOfMeasure: true,
+              standardBagWeightKg: true,
+              standardDensityKgPerLitre: true,
+            },
           },
         },
       }),
@@ -1089,7 +1373,10 @@ export class WarehouseManagerService {
     // A throw from resolvePolicy means "no policy configured" — that client's
     // outstanding fee stays null, so the UI renders a dash instead of a zero.
     type PolicyOrMiss =
-      | { ok: true; policy: { feeType: any; rate: number } }
+      | {
+          ok: true;
+          policy: { feeType: any; rate: number; gracePeriodDays: number };
+        }
       | { ok: false };
     const policyCache = new Map<string, Promise<PolicyOrMiss>>();
     const policyKey = (w: string, c: string) => `${w}::${c}`;
@@ -1103,7 +1390,11 @@ export class WarehouseManagerService {
             .then(
               (p): PolicyOrMiss => ({
                 ok: true,
-                policy: { feeType: p.feeType, rate: p.rate },
+                policy: {
+                  feeType: p.feeType,
+                  rate: p.rate,
+                  gracePeriodDays: p.gracePeriodDays,
+                },
               }),
             )
             .catch((): PolicyOrMiss => ({ ok: false })),
@@ -1124,13 +1415,14 @@ export class WarehouseManagerService {
       }
       let fee = 0;
       try {
-        fee = this.storageFees.calculateFee(
-          result.policy,
-          Number(r.quantity),
-          r.commodity.unitOfMeasure,
-          r.dateOfDeposit,
-          now,
-          r.commodity.standardBagWeightKg ?? undefined,
+        fee = Number(
+          this.storageFees.calculateFee(
+            result.policy,
+            r.quantity,
+            measureOf(r.commodity),
+            r.dateOfDeposit,
+            now,
+          ),
         );
       } catch {
         // e.g. PER_BAG_PER_WEEK without bag weight — treat as missing fee.
@@ -1155,7 +1447,28 @@ export class WarehouseManagerService {
   // ── receipt detail (tree-backed, explicit) ────────────────────────────────
 
   async getReceiptDetail(tenantId: string, receiptId: string) {
+    await this.assertReceiptVisible(tenantId, receiptId);
     return this.query.getReceiptDetail(tenantId, receiptId);
+  }
+
+  /** 404 unless the receipt is in the manager's warehouses (AZ-04). */
+  private async assertReceiptVisible(tenantId: string, receiptId: string) {
+    const scope = await this.whScope.warehouseIds(tenantId);
+    const found = await this.prisma.receipt.findFirst({
+      where: {
+        id: receiptId,
+        tenantId,
+        ...(scope ? { warehouseId: { in: scope } } : {}),
+      },
+      select: { id: true },
+    });
+    if (!found) throw new NotFoundException('Receipt not found');
+  }
+
+  /** `where` for a withdrawal, loan or trade in the manager's warehouses. */
+  private async heldInScope(tenantId: string) {
+    const scope = await this.whScope.warehouseIds(tenantId);
+    return scope ? { receipt: { warehouseId: { in: scope } } } : {};
   }
 
   // ── per-client unified transaction history ────────────────────────────────
@@ -1184,7 +1497,7 @@ export class WarehouseManagerService {
             where: {
               tenantId,
               clientId: clientUserId,
-              parentReceiptId: null,
+              ...DEPOSIT_ROOT,
               ...whR,
             },
             include: { commodity: { select: { name: true } } },
@@ -1237,7 +1550,7 @@ export class WarehouseManagerService {
         reference: w.reference,
         status: w.status,
         commodity: w.receipt.commodity.name,
-        quantity: w.quantity,
+        quantity: toNum(w.quantity),
         receiptId: w.receiptId,
         receiptNumber: w.receipt.receiptNumber,
         warehouseId: w.receipt.warehouseId,
@@ -1263,7 +1576,7 @@ export class WarehouseManagerService {
         reference: t.reference,
         status: t.status,
         commodity: t.receipt.commodity.name,
-        quantity: t.quantity,
+        quantity: toNum(t.quantity),
         receiptId: t.receiptId,
         receiptNumber: t.receipt.receiptNumber,
         warehouseId: t.receipt.warehouseId,
@@ -1357,7 +1670,12 @@ export class WarehouseManagerService {
       this.prisma.withdrawal.findMany({
         where,
         include: {
-          receipt: { include: { commodity: true, warehouse: true } },
+          receipt: {
+            include: {
+              commodity: true,
+              warehouse: { select: WAREHOUSE_PUBLIC_SELECT },
+            },
+          },
           client: { select: { firstName: true, lastName: true } },
         },
         orderBy: { createdAt: 'desc' },
@@ -1375,7 +1693,7 @@ export class WarehouseManagerService {
         receiptNumber: w.receipt.receiptNumber,
         clientName: `${w.client.firstName} ${w.client.lastName}`,
         commodity: w.receipt.commodity.name,
-        quantity: w.quantity,
+        quantity: toNum(w.quantity),
         grade: w.receipt.grade,
         warehouse: w.receipt.warehouse.name,
         status: w.status,
@@ -1387,15 +1705,34 @@ export class WarehouseManagerService {
 
   async getWithdrawalDetail(tenantId: string, withdrawalId: string) {
     const w = await this.prisma.withdrawal.findFirst({
-      where: { id: withdrawalId, tenantId },
+      where: {
+        id: withdrawalId,
+        tenantId,
+        ...(await this.heldInScope(tenantId)),
+      },
       include: {
-        receipt: { include: { commodity: true, warehouse: true } },
+        receipt: {
+          include: {
+            commodity: true,
+            warehouse: { select: WAREHOUSE_PUBLIC_SELECT },
+          },
+        },
         client: {
           select: { id: true, firstName: true, lastName: true, email: true },
         },
+        createdBy: { select: { id: true, firstName: true, lastName: true } },
+        paymentConfirmedBy: {
+          select: { id: true, firstName: true, lastName: true },
+        },
+        approvedBy: { select: { id: true, firstName: true, lastName: true } },
+        rejectedBy: { select: { id: true, firstName: true, lastName: true } },
+        dispatchedBy: { select: { id: true, firstName: true, lastName: true } },
       },
     });
     if (!w) throw new NotFoundException('Withdrawal not found');
+    const person = (
+      u: { id: string; firstName: string; lastName: string } | null,
+    ) => (u ? { id: u.id, name: `${u.firstName} ${u.lastName}` } : null);
 
     const [receiptDetail, txnChain] = await Promise.all([
       this.query.getReceiptDetail(tenantId, w.receiptId).catch(() => null),
@@ -1408,14 +1745,31 @@ export class WarehouseManagerService {
       id: w.id,
       reference: w.reference,
       status: w.status,
-      quantity: w.quantity,
+      quantity: toNum(w.quantity),
       reason: w.reason,
       plannedDate: w.plannedDate,
-      storageFee: w.storageFee,
-      handlingFee: w.handlingFee,
-      totalFee: w.totalFee,
+      storageFee: toNum(w.storageFee),
+      handlingFee: toNum(w.handlingFee),
+      totalFee: toNum(w.totalFee),
+      currency: w.currency,
+      // The payment record (FEE-03) and any late fee at dispatch (FEE-02).
+      paidAmount: toNum(w.paidAmount),
+      paidAt: w.paidAt,
+      feeLockedThrough: w.feeLockedThrough,
+      lateFee: toNum(w.lateFee),
+      // Set when the fee was billed, at dispatch (FE-13).
+      feesBilledAt: w.feesBilledAt,
       approvedAt: w.approvedAt,
+      dispatchedAt: w.dispatchedAt,
       rejectionReason: w.rejectionReason,
+      // Who did what (AUD-01).
+      actors: {
+        createdBy: person(w.createdBy),
+        paymentConfirmedBy: person(w.paymentConfirmedBy),
+        approvedBy: person(w.approvedBy),
+        rejectedBy: person(w.rejectedBy),
+        dispatchedBy: person(w.dispatchedBy),
+      },
       client: w.client,
       receipt: {
         id: w.receipt.id,
@@ -1442,7 +1796,7 @@ export class WarehouseManagerService {
     const [deposits, withdrawals, loans, trades, dispatches] =
       await Promise.all([
         this.prisma.receipt.count({
-          where: { tenantId, parentReceiptId: null, ...whR },
+          where: { tenantId, ...DEPOSIT_ROOT, ...whR },
         }),
         this.prisma.withdrawal.count({ where: { tenantId, ...whT } }),
         this.prisma.loan.count({ where: { tenantId, ...whT } }),
@@ -1462,6 +1816,12 @@ export class WarehouseManagerService {
   private async collectTransactions(
     tenantId: string,
     clientUserId?: string,
+    /**
+     * Only the newest `newestOf` of each kind. Enough for "the newest N
+     * overall", which the dashboards need, without loading every row
+     * (B-18).
+     */
+    opts: { newestOf?: number } = {},
   ) {
     const scope = await this.whScope.warehouseIds(tenantId);
     const whR = scope ? { warehouseId: { in: scope } } : {};
@@ -1470,26 +1830,57 @@ export class WarehouseManagerService {
     const sel = {
       select: { id: true, firstName: true, lastName: true },
     } as const;
+    // API-06: every row names its warehouse and the commodity's unit.
+    const lot = {
+      select: {
+        id: true,
+        receiptNumber: true,
+        quantity: true,
+        warehouseId: true,
+        warehouse: { select: { name: true } },
+        commodity: { select: { id: true, name: true, unitOfMeasure: true } },
+      },
+    } as const;
+    const place = (r: {
+      warehouseId: string;
+      warehouse: { name: string };
+      commodity: { id: string; name: string; unitOfMeasure: string };
+    }) => ({
+      commodity: r.commodity.name,
+      commodityId: r.commodity.id,
+      unit: r.commodity.unitOfMeasure,
+      warehouseId: r.warehouseId,
+      warehouseName: r.warehouse.name,
+    });
 
     const [deposits, withdrawals, loans, trades] = await Promise.all([
       this.prisma.receipt.findMany({
-        where: { tenantId, parentReceiptId: null, ...clientFilter, ...whR },
-        include: { commodity: { select: { name: true } }, client: sel },
+        where: { tenantId, ...DEPOSIT_ROOT, ...clientFilter, ...whR },
+        select: {
+          ...lot.select,
+          status: true,
+          clientId: true,
+          createdAt: true,
+          client: sel,
+        },
+        orderBy: { createdAt: 'desc' },
+        take: opts.newestOf,
       }),
       this.prisma.withdrawal.findMany({
         where: { tenantId, ...clientFilter, ...whT },
-        include: {
-          receipt: { include: { commodity: true } },
-          client: sel,
-        },
+        include: { receipt: lot, client: sel },
+        orderBy: { createdAt: 'desc' },
+        take: opts.newestOf,
       }),
       this.prisma.loan.findMany({
         where: { tenantId, ...clientFilter, ...whT },
         include: {
-          receipt: { include: { commodity: true } },
+          receipt: lot,
           client: sel,
           financier: { select: { name: true } },
         },
+        orderBy: { createdAt: 'desc' },
+        take: opts.newestOf,
       }),
       this.prisma.trade.findMany({
         where: clientUserId
@@ -1499,7 +1890,9 @@ export class WarehouseManagerService {
               ...whT,
             }
           : { tenantId, ...whT },
-        include: { receipt: { include: { commodity: true } }, seller: sel },
+        include: { receipt: lot, seller: sel },
+        orderBy: { createdAt: 'desc' },
+        take: opts.newestOf,
       }),
     ]);
 
@@ -1514,11 +1907,10 @@ export class WarehouseManagerService {
         status: r.status,
         clientId: r.clientId,
         clientName: name(r.client),
-        commodity: r.commodity.name,
+        ...place(r),
         quantity: Number(r.quantity),
         receiptId: r.id,
         receiptNumber: r.receiptNumber,
-        warehouseId: r.warehouseId,
         counterparty: null as string | null,
         date: r.createdAt,
       })),
@@ -1529,11 +1921,10 @@ export class WarehouseManagerService {
         status: w.status,
         clientId: w.clientId,
         clientName: name(w.client),
-        commodity: w.receipt.commodity.name,
-        quantity: w.quantity,
+        ...place(w.receipt),
+        quantity: Number(w.quantity),
         receiptId: w.receiptId,
         receiptNumber: w.receipt.receiptNumber,
-        warehouseId: w.receipt.warehouseId,
         counterparty: null as string | null,
         date: w.createdAt,
       })),
@@ -1544,11 +1935,10 @@ export class WarehouseManagerService {
         status: l.status,
         clientId: l.clientId,
         clientName: name(l.client),
-        commodity: l.receipt.commodity.name,
+        ...place(l.receipt),
         quantity: Number(l.receipt.quantity),
         receiptId: l.receiptId,
         receiptNumber: l.receipt.receiptNumber,
-        warehouseId: l.receipt.warehouseId,
         counterparty: l.financier.name,
         date: l.createdAt,
       })),
@@ -1559,11 +1949,10 @@ export class WarehouseManagerService {
         status: t.status,
         clientId: t.sellerId,
         clientName: name(t.seller),
-        commodity: t.receipt.commodity.name,
-        quantity: t.quantity,
+        ...place(t.receipt),
+        quantity: Number(t.quantity),
         receiptId: t.receiptId,
         receiptNumber: t.receipt.receiptNumber,
-        warehouseId: t.receipt.warehouseId,
         counterparty: null as string | null,
         date: t.createdAt,
       })),
@@ -1572,17 +1961,20 @@ export class WarehouseManagerService {
 
   async listTransactions(
     tenantId: string,
-    opts: {
-      type?: string;
-      search?: string;
-      clientId?: string;
-      warehouseId?: string;
-      fromDate?: string | Date;
-      toDate?: string | Date;
-      page?: string;
-      limit?: string;
-    },
+    opts: TransactionListFilters & { page?: string; limit?: string },
   ) {
+    const items = await this.findTransactions(tenantId, opts);
+    const page = Math.max(1, parseInt(opts.page || '1', 10));
+    const limit = Math.min(200, Math.max(1, parseInt(opts.limit || '20', 10)));
+    const total = items.length;
+    return {
+      data: items.slice((page - 1) * limit, page * limit),
+      meta: { total, page, limit, totalPages: Math.ceil(total / limit) || 1 },
+    };
+  }
+
+  /** Every transaction matching the filters, newest first (exports). */
+  async findTransactions(tenantId: string, opts: TransactionListFilters) {
     let items = await this.collectTransactions(tenantId);
 
     const want = (opts.type ?? '').toUpperCase();
@@ -1595,45 +1987,42 @@ export class WarehouseManagerService {
     }
     if (opts.warehouseId) {
       const w = opts.warehouseId;
-      items = items.filter((i) => (i as any).warehouseId === w);
+      items = items.filter((i) => i.warehouseId === w);
     }
+    // Plain dates are whole Lagos days, both ends included (R-10).
     if (opts.fromDate) {
       const fd =
         typeof opts.fromDate === 'string'
-          ? new Date(opts.fromDate)
+          ? rangeStart(opts.fromDate)
           : opts.fromDate;
       items = items.filter((i) => i.date.getTime() >= fd.getTime());
     }
     if (opts.toDate) {
       const td =
-        typeof opts.toDate === 'string' ? new Date(opts.toDate) : opts.toDate;
+        typeof opts.toDate === 'string' ? rangeEnd(opts.toDate) : opts.toDate;
       items = items.filter((i) => i.date.getTime() <= td.getTime());
     }
-    if (opts.search) {
-      const q = opts.search.toLowerCase();
-      items = items.filter(
-        (i) =>
-          i.reference.toLowerCase().includes(q) ||
-          i.clientName.toLowerCase().includes(q) ||
-          i.commodity.toLowerCase().includes(q),
-      );
+    // Every word must match the reference, the client or the commodity.
+    const words = searchWords(opts.search).map((w) => w.toLowerCase());
+    if (words.length) {
+      items = items.filter((i) => {
+        const fields = [i.reference, i.clientName, i.commodity].map((f) =>
+          f.toLowerCase(),
+        );
+        return words.every((w) => fields.some((f) => f.includes(w)));
+      });
     }
-
-    const page = Math.max(1, parseInt(opts.page || '1', 10));
-    const limit = Math.min(200, Math.max(1, parseInt(opts.limit || '20', 10)));
-    const total = items.length;
-    return {
-      data: items.slice((page - 1) * limit, page * limit),
-      meta: { total, page, limit, totalPages: Math.ceil(total / limit) || 1 },
-    };
+    return items;
   }
 
   async getTransactionDetail(tenantId: string, type: string, id: string) {
     const t = type.toUpperCase() === 'PLEDGE' ? 'LOAN' : type.toUpperCase();
 
     if (t === 'DEPOSIT') {
+      await this.assertReceiptVisible(tenantId, id);
       return { type: 'DEPOSIT', ...(await this.query.getReceiptDetail(tenantId, id)) };
     }
+    const inScope = await this.heldInScope(tenantId);
 
     const ledger = await this.query
       .getTransactionDetail(tenantId, t as TxnType, id)
@@ -1641,16 +2030,30 @@ export class WarehouseManagerService {
 
     if (t === 'WITHDRAWAL') {
       const w = await this.prisma.withdrawal.findFirst({
-        where: { id, tenantId },
+        where: { id, tenantId, ...inScope },
         include: {
-          receipt: { include: { commodity: true, warehouse: true } },
+          receipt: {
+            include: {
+              commodity: true,
+              warehouse: { select: WAREHOUSE_PUBLIC_SELECT },
+            },
+          },
           client: { select: { id: true, firstName: true, lastName: true } },
         },
       });
       if (!w) throw new NotFoundException('Transaction not found');
       return {
         type: 'WITHDRAWAL',
-        record: w,
+        // Amounts as numbers, as before (DATA-01).
+        record: {
+          ...w,
+          quantity: toNum(w.quantity),
+          storageFee: toNum(w.storageFee),
+          handlingFee: toNum(w.handlingFee),
+          totalFee: toNum(w.totalFee),
+          paidAmount: toNum(w.paidAmount),
+          lateFee: toNum(w.lateFee),
+        },
         receiptLineage: await this.query
           .getReceiptDetail(tenantId, w.receiptId)
           .catch(() => null),
@@ -1659,9 +2062,14 @@ export class WarehouseManagerService {
     }
     if (t === 'LOAN') {
       const l = await this.prisma.loan.findFirst({
-        where: { id, tenantId },
+        where: { id, tenantId, ...inScope },
         include: {
-          receipt: { include: { commodity: true, warehouse: true } },
+          receipt: {
+            include: {
+              commodity: true,
+              warehouse: { select: WAREHOUSE_PUBLIC_SELECT },
+            },
+          },
           client: { select: { id: true, firstName: true, lastName: true } },
           financier: { select: { id: true, name: true } },
         },
@@ -1669,7 +2077,13 @@ export class WarehouseManagerService {
       if (!l) throw new NotFoundException('Transaction not found');
       return {
         type: 'LOAN',
-        record: l,
+        record: {
+          ...l,
+          amount: toNum(l.amount),
+          interestRate: toNum(l.interestRate),
+          totalInterest: toNum(l.totalInterest),
+          monthlyPayment: toNum(l.monthlyPayment),
+        },
         receiptLineage: await this.query
           .getReceiptDetail(tenantId, l.receiptId)
           .catch(() => null),
@@ -1678,9 +2092,14 @@ export class WarehouseManagerService {
     }
     if (t === 'TRADE') {
       const tr = await this.prisma.trade.findFirst({
-        where: { id, tenantId },
+        where: { id, tenantId, ...inScope },
         include: {
-          receipt: { include: { commodity: true, warehouse: true } },
+          receipt: {
+            include: {
+              commodity: true,
+              warehouse: { select: WAREHOUSE_PUBLIC_SELECT },
+            },
+          },
           seller: { select: { id: true, firstName: true, lastName: true } },
           buyer: { select: { id: true, firstName: true, lastName: true } },
         },
@@ -1688,7 +2107,12 @@ export class WarehouseManagerService {
       if (!tr) throw new NotFoundException('Transaction not found');
       return {
         type: 'TRADE',
-        record: tr,
+        record: {
+          ...tr,
+          quantity: toNum(tr.quantity),
+          pricePerUnit: toNum(tr.pricePerUnit),
+          totalPrice: toNum(tr.totalPrice),
+        },
         receiptLineage: await this.query
           .getReceiptDetail(tenantId, tr.receiptId)
           .catch(() => null),
@@ -1732,12 +2156,12 @@ export class WarehouseManagerService {
         _sum: { quantity: true },
       }),
       this.prisma.receipt.count({
-        where: { tenantId, parentReceiptId: null, ...whR },
+        where: { tenantId, ...DEPOSIT_ROOT, ...whR },
       }),
       this.prisma.receipt.count({
         where: {
           tenantId,
-          parentReceiptId: null,
+          ...DEPOSIT_ROOT,
           createdAt: { gte: twoMo },
           ...whR,
         },
@@ -1856,8 +2280,11 @@ export class WarehouseManagerService {
       gradingLogic: commodity.gradingLogic,
       numberOfGrades: commodity.numberOfGrades,
       gradingParameterCount: commodity._count.gradingParameters,
+      // In the warehouse, and how much of it is free or pledged (FLOW-05).
       summary: {
-        total: sum('ACTIVE'),
+        total: IN_WAREHOUSE_STATUSES.reduce((n, st) => n + sum(st), 0),
+        available: sum('ACTIVE'),
+        pledged: PLEDGED_STATUSES.reduce((n, st) => n + sum(st), 0),
         withdrawn: sum('WITHDRAWN'),
         loaned: sum('HELD_LOAN'),
         traded: sum('TRADED_OUT') + sum('HELD_TRADE'),
@@ -1970,14 +2397,20 @@ export class WarehouseManagerService {
       this.prisma.clientProfile.count({
         where: { tenantId, user: { ...us }, createdAt: { gte: twoMo } },
       }),
+      // Volumes count everything in the warehouse, held or not (FLOW-05).
       this.prisma.receipt.groupBy({
         by: ['commodityId'],
-        where: { tenantId, status: 'ACTIVE', ...whR },
+        where: { tenantId, status: { in: IN_WAREHOUSE_STATUSES }, ...whR },
         _sum: { quantity: true },
       }),
       this.prisma.receipt.groupBy({
         by: ['commodityId'],
-        where: { tenantId, status: 'ACTIVE', createdAt: { gte: twoMo }, ...whR },
+        where: {
+          tenantId,
+          status: { in: IN_WAREHOUSE_STATUSES },
+          createdAt: { gte: twoMo },
+          ...whR,
+        },
         _sum: { quantity: true },
       }),
       this.prisma.receipt.count({
@@ -2017,7 +2450,7 @@ export class WarehouseManagerService {
       }),
       this.prisma.receipt.groupBy({
         by: ['commodityId'],
-        where: { tenantId, status: 'ACTIVE', ...whR },
+        where: { tenantId, status: { in: IN_WAREHOUSE_STATUSES }, ...whR },
         _sum: { quantity: true },
       }),
       this.prisma.commodity.findMany({
@@ -2030,14 +2463,16 @@ export class WarehouseManagerService {
       }),
       this.prisma.receipt.groupBy({
         by: ['warehouseId'],
-        where: { tenantId, status: 'ACTIVE', ...whR },
+        where: { tenantId, status: { in: IN_WAREHOUSE_STATUSES }, ...whR },
         _sum: { quantity: true },
       }),
-      this.collectTransactions(tenantId),
+      // Eight recent rows are shown: the newest eight of each kind are
+      // enough (B-18).
+      this.collectTransactions(tenantId, undefined, { newestOf: 8 }),
       this.prisma.receipt.findMany({
         where: {
           tenantId,
-          parentReceiptId: null,
+          ...DEPOSIT_ROOT,
           createdAt: { gte: sixMo },
           ...whR,
         },
@@ -2162,10 +2597,11 @@ export class WarehouseManagerService {
     }
     for (const w of wdrMoves) {
       const row = bucket(w.createdAt);
-      row.withdrawals += w.quantity;
+      const qty = Number(w.quantity);
+      row.withdrawals += qty;
       row.withdrawalCount += 1;
       const pc = perComm(row, w.receipt.commodityId);
-      pc.withdrawals += w.quantity;
+      pc.withdrawals += qty;
       pc.withdrawalCount += 1;
     }
 
@@ -2287,7 +2723,7 @@ export class WarehouseManagerService {
       this.prisma.receipt.findMany({
         where: {
           tenantId,
-          parentReceiptId: null,
+          ...DEPOSIT_ROOT,
           ...(commodityIds ? { commodityId: { in: commodityIds } } : {}),
           ...whR,
           ...dateFilter,
@@ -2388,10 +2824,11 @@ export class WarehouseManagerService {
     for (const w of withdrawals) {
       const key = this.bucketKey(w.createdAt, granularity);
       const row = get(key);
-      row.withdrawals += w.quantity;
+      const qty = Number(w.quantity);
+      row.withdrawals += qty;
       row.withdrawalCount += 1;
       const pc = perComm(row, w.receipt.commodityId);
-      pc.withdrawals += w.quantity;
+      pc.withdrawals += qty;
       pc.withdrawalCount += 1;
     }
 
@@ -2443,8 +2880,8 @@ export class WarehouseManagerService {
     const period = opts.period ?? '6m';
     if (period === 'custom') {
       return {
-        from: opts.from ? new Date(opts.from) : null,
-        to: opts.to ? new Date(opts.to) : null,
+        from: opts.from ? rangeStart(opts.from) : null,
+        to: opts.to ? rangeEnd(opts.to) : null,
       };
     }
     if (period === 'all') return { from: null, to: null };
@@ -2626,7 +3063,10 @@ export class WarehouseManagerService {
       nationality: profile.nationality,
       stateOfOrigin: profile.stateOfOrigin,
       lga: profile.lga,
-      nationalId: profile.nationalId,
+      // Identifiers are masked here (B-12); GET /manager/clients/:id/kyc
+      // gives the full values, audited, for the edit form.
+      kycMasked: true,
+      nationalId: maskTail(profile.nationalId),
       profilePhotoUrl: profile.user.profilePhotoUrl ?? profile.profilePhotoUrl,
       idDocumentUrl: profile.idDocumentUrl,
 
@@ -2649,7 +3089,7 @@ export class WarehouseManagerService {
       focusCommodityIds: profile.focusCommodities.map((f) => f.commodity.id),
       bank: {
         accountName: profile.bankAccountName,
-        accountNumber: profile.bankAccountNumber,
+        accountNumber: maskTail(profile.bankAccountNumber),
         bankName: profile.bankName,
       },
       nextOfKin: {
@@ -2680,12 +3120,12 @@ export class WarehouseManagerService {
                 phoneNumber: profile.user.phoneNumber,
                 email: profile.user.email,
                 residentialAddress: profile.user.residentialAddress,
-                mothersMaidenName: profile.mothersMaidenName,
+                mothersMaidenName: maskTail(profile.mothersMaidenName, 0),
                 maritalStatus: profile.maritalStatus,
                 nationality: profile.nationality,
                 stateOfOrigin: profile.stateOfOrigin,
                 idType: profile.idType,
-                idNumber: profile.idNumber,
+                idNumber: maskTail(profile.idNumber),
                 idIssueDate: profile.idIssueDate,
                 idExpiryDate: profile.idExpiryDate,
               },
@@ -2698,16 +3138,16 @@ export class WarehouseManagerService {
                 residentialAddress: d.residentialAddress,
                 phoneNumber: d.phoneNumber,
                 email: d.email,
-                mothersMaidenName: d.mothersMaidenName,
+                mothersMaidenName: maskTail(d.mothersMaidenName, 0),
                 gender: d.gender,
                 dateOfBirth: d.dateOfBirth,
                 nationality: d.nationality,
                 stateOfOrigin: d.stateOfOrigin,
                 maritalStatus: d.maritalStatus,
-                bvn: d.bvn,
-                nin: d.nin,
+                bvn: maskTail(d.bvn),
+                nin: maskTail(d.nin),
                 idType: d.idType,
-                idNumber: d.idNumber,
+                idNumber: maskTail(d.idNumber),
                 idIssueDate: d.idIssueDate,
                 idExpiryDate: d.idExpiryDate,
               })),
@@ -2725,11 +3165,10 @@ export class WarehouseManagerService {
             }
           : null,
       receiptStats: { active, liened, cancelled, total },
-      // Client's transaction-security posture — drives the WM on-behalf form:
-      //   • twoFactorEnabled true  → render the OTP step (WM clicks "Send OTP
-      //     to client", client reads it back, WM enters it on submit).
-      //   • twoFactorEnabled false → no OTP step, submit goes straight through.
-      // `transactionPinSet` is informational only on this view — the WM never
+      // Client's transaction-security posture, informational on this view.
+      // Every on-behalf withdrawal, trade or loan needs the client's OTP
+      // whatever these say (AZ-08): the WM clicks "Send OTP to client", the
+      // client reads it back, the WM enters it on submit. The WM never
       // enters the client's PIN (the on-behalf flow skips it by design).
       security: {
         twoFactorEnabled: profile.user.twoFactorEnabled,
@@ -2778,6 +3217,19 @@ export class WarehouseManagerService {
     dto: UpdateClientDto,
     managerUserId: string,
   ) {
+    // The detail shows identifiers masked (B-12). A form that sends one
+    // back unchanged must leave the real value alone.
+    dto = withoutMasked(dto, [
+      'nationalId',
+      'bankAccountNumber',
+      'idNumber',
+      'mothersMaidenName',
+    ]);
+    if (dto.directors) {
+      dto.directors = dto.directors.map((d) =>
+        withoutMasked(d, ['bvn', 'nin', 'idNumber', 'mothersMaidenName']),
+      );
+    }
     // Scope enforcement mirrors getClient: the WM can only patch clients
     // in their scope. Without this, any WM in the tenant could edit any
     // client's profile (bank details, NoK, contact info) by knowing the id.
@@ -2791,6 +3243,26 @@ export class WarehouseManagerService {
     });
     if (!profile) throw new NotFoundException('Client not found');
 
+    // Staff see the photo and ID through an authenticated fetch, so a new
+    // link must be a file this organisation uploaded. The edit form sends
+    // the stored link back unchanged, which is not a new link.
+    const clientUser = await this.prisma.user.findUnique({
+      where: { id: clientUserId },
+      select: { profilePhotoUrl: true },
+    });
+    const profilePhotoUrl = await this.storage.acceptDocumentUrl(
+      dto.profilePhotoUrl,
+      {
+        kinds: ['PROFILE_PHOTO'],
+        tenantId,
+        current: [profile.profilePhotoUrl, clientUser?.profilePhotoUrl ?? null],
+      },
+    );
+    const idDocumentUrl = await this.storage.acceptDocumentUrl(
+      dto.idDocumentUrl,
+      { kinds: ['ID_DOCUMENT'], tenantId, current: profile.idDocumentUrl },
+    );
+
     const userData: any = {};
     if (dto.firstName !== undefined) userData.firstName = dto.firstName;
     if (dto.lastName !== undefined) userData.lastName = dto.lastName;
@@ -2802,9 +3274,8 @@ export class WarehouseManagerService {
     // without this mirror the WM uploads an avatar but the client sees
     // their initials. Empty string normalises to null — same convention
     // as the self-update path in UsersService.updateMe.
-    if (dto.profilePhotoUrl !== undefined) {
-      userData.profilePhotoUrl =
-        dto.profilePhotoUrl === '' ? null : dto.profilePhotoUrl;
+    if (profilePhotoUrl !== undefined) {
+      userData.profilePhotoUrl = profilePhotoUrl;
     }
 
     // NIN / BVN uniqueness check when either is being changed. Excludes
@@ -2836,10 +3307,17 @@ export class WarehouseManagerService {
       dateOfIncorporation,
       idIssueDate,
       idExpiryDate,
+      // Validated above; written from the checked values below.
+      profilePhotoUrl: _profilePhotoUrl,
+      idDocumentUrl: _idDocumentUrl,
       ...rest
     } = dto;
 
     const profileData: any = { ...rest };
+    if (profilePhotoUrl !== undefined) {
+      profileData.profilePhotoUrl = profilePhotoUrl;
+    }
+    if (idDocumentUrl !== undefined) profileData.idDocumentUrl = idDocumentUrl;
     if (dateOfIncorporation !== undefined) {
       profileData.dateOfIncorporation = dateOfIncorporation
         ? new Date(dateOfIncorporation)
@@ -2867,34 +3345,92 @@ export class WarehouseManagerService {
       }
     }
 
-    // Validate director/document cross-references the same way createClient does.
-    if (documentsPatch !== undefined) {
-      const refs = new Set(
-        (directorsPatch ?? []).map((d) => d.ref).filter((r): r is string => !!r),
-      );
-      for (const doc of documentsPatch) {
-        if (doc.scope === 'DIRECTOR') {
-          if (!doc.directorRef) {
-            throw new BadRequestException(
-              'documents with scope=DIRECTOR must include directorRef.',
-            );
-          }
-          if (directorsPatch !== undefined && !refs.has(doc.directorRef)) {
-            throw new BadRequestException(
-              `documents[].directorRef='${doc.directorRef}' does not match any director.ref in this payload.`,
-            );
-          }
+    // Directors and documents merge by id (FLOW-14). Check the payload
+    // against what the client has before opening the transaction.
+    const currentDirectors =
+      directorsPatch !== undefined || documentsPatch !== undefined
+        ? await this.prisma.clientDirector.findMany({
+            where: { clientProfileId: profile.id },
+            select: { id: true },
+          })
+        : [];
+    const currentDocuments =
+      documentsPatch !== undefined
+        ? await this.prisma.clientDocument.findMany({
+            where: { clientProfileId: profile.id },
+            select: { id: true, url: true, scope: true, scopeRefId: true },
+          })
+        : [];
+    const directorIds = new Set(currentDirectors.map((d) => d.id));
+    const removedDirectors = new Set(
+      (directorsPatch ?? []).filter((d) => d.id && d.remove).map((d) => d.id!),
+    );
+    const newDirectorRefs = new Set(
+      (directorsPatch ?? []).filter((d) => !d.id && d.ref).map((d) => d.ref!),
+    );
+    for (const d of directorsPatch ?? []) {
+      if (d.id && !directorIds.has(d.id)) {
+        throw new BadRequestException(
+          `directors[].id '${d.id}' is not a director of this client.`,
+        );
+      }
+      if (!d.id && !d.remove && (!d.firstName || !d.lastName)) {
+        throw new BadRequestException(
+          'A new director needs firstName and lastName.',
+        );
+      }
+    }
+    const documentsById = new Map(
+      currentDocuments.map((d) => [d.id, d] as const),
+    );
+    const newUrls: string[] = [];
+    for (const doc of documentsPatch ?? []) {
+      const current = doc.id ? documentsById.get(doc.id) : undefined;
+      if (doc.id && !current) {
+        throw new BadRequestException(
+          `documents[].id '${doc.id}' is not a document of this client.`,
+        );
+      }
+      if (doc.remove) continue;
+      if (!current && (!doc.type || !doc.scope || !doc.url)) {
+        throw new BadRequestException(
+          'A new document needs type, scope and url.',
+        );
+      }
+      if (doc.url && doc.url !== current?.url) newUrls.push(doc.url);
+      const scope = doc.scope ?? current?.scope;
+      if (scope === 'DIRECTOR') {
+        // A new director by its `ref`, or an existing one by id.
+        const ref = doc.directorRef ?? current?.scopeRefId ?? undefined;
+        const known =
+          !!ref &&
+          (newDirectorRefs.has(ref) ||
+            (directorIds.has(ref) && !removedDirectors.has(ref)));
+        if (!known) {
+          throw new BadRequestException(
+            'documents with scope=DIRECTOR must name a director of this client in directorRef: the ref of a new one, or the id of an existing one.',
+          );
         }
       }
     }
 
     // File-URL validation (same rule as createClient — only URLs our
-    // storage layer issued are accepted). Runs against whatever the caller
-    // is patching: if `documents` is omitted, we don't touch existing rows
-    // and there's nothing to validate.
-    if (documentsPatch !== undefined) {
-      await this.storage.assertOwnedUrls(documentsPatch.map((d) => d.url));
-    }
+    // storage layer issued are accepted), for links the edit adds or
+    // changes. A link sent back unchanged isn't new.
+    if (newUrls.length) await this.storage.assertOwnedUrls(newUrls);
+
+    // What the edit changes, for the audit row (AUD-01). Bank details and
+    // next of kin are named; an account number is shown by its last four.
+    const changed = (fields: readonly string[]) =>
+      fields.filter(
+        (f) =>
+          (dto as any)[f] !== undefined &&
+          ((dto as any)[f] ?? null) !== ((profile as any)[f] ?? null),
+      );
+    const bankFields = changed(BANK_FIELDS);
+    const nokFields = changed(NOK_FIELDS);
+    const lastFour = (v: string | null | undefined) =>
+      v ? `…${v.slice(-4)}` : null;
 
     await this.prisma.$transaction(async (tx) => {
       if (Object.keys(userData).length) {
@@ -2903,6 +3439,39 @@ export class WarehouseManagerService {
       await tx.clientProfile.update({
         where: { id: profile.id },
         data: profileData,
+      });
+      await tx.activityLog.create({
+        data: {
+          tenantId,
+          userId: managerUserId,
+          action: 'client.updated',
+          entityType: 'CLIENT',
+          entityId: clientUserId,
+          description: bankFields.length
+            ? `Client ${profile.clientCode}'s details were edited, including their bank details`
+            : `Client ${profile.clientCode}'s details were edited`,
+          metadata: {
+            fields: [
+              ...Object.keys(userData),
+              ...Object.keys(profileData),
+              ...(focusIds !== undefined ? ['focusCommodityIds'] : []),
+              ...(directorsPatch !== undefined ? ['directors'] : []),
+              ...(documentsPatch !== undefined ? ['documents'] : []),
+            ],
+            bankDetails: bankFields.length
+              ? {
+                  fields: bankFields,
+                  accountNumber: {
+                    from: lastFour(profile.bankAccountNumber),
+                    to: lastFour(
+                      dto.bankAccountNumber ?? profile.bankAccountNumber,
+                    ),
+                  },
+                }
+              : null,
+            nextOfKinFields: nokFields,
+          } as Prisma.InputJsonValue,
+        },
       });
 
       // Replace the focus set when supplied; omit to keep, `[]` to clear.
@@ -2922,72 +3491,94 @@ export class WarehouseManagerService {
         }
       }
 
-      // Director replace. Same semantics as focusCommodityIds: omit to
-      // leave alone, `[]` to clear, populated array to fully replace.
+      // Directors: merge by id. Removing one removes its documents too.
       const refToId = new Map<string, string>();
-      if (directorsPatch !== undefined) {
-        await tx.clientDirector.deleteMany({
-          where: { clientProfileId: profile.id },
-        });
-        for (const d of directorsPatch) {
+      for (const d of directorsPatch ?? []) {
+        if (d.id && d.remove) {
+          await tx.clientDocument.deleteMany({
+            where: {
+              clientProfileId: profile.id,
+              scope: 'DIRECTOR',
+              scopeRefId: d.id,
+            },
+          });
+          await tx.clientDirector.delete({ where: { id: d.id } });
+        } else if (d.id) {
+          await tx.clientDirector.update({
+            where: { id: d.id },
+            data: directorFields(d),
+          });
+        } else if (!d.remove) {
           const created = await tx.clientDirector.create({
             data: {
               tenantId,
               clientProfileId: profile.id,
-              firstName: d.firstName,
-              lastName: d.lastName,
-              otherNames: d.otherNames,
-              designation: d.designation,
-              residentialAddress: d.residentialAddress,
-              phoneNumber: d.phoneNumber,
-              email: d.email,
-              mothersMaidenName: d.mothersMaidenName,
-              gender: d.gender,
-              dateOfBirth: d.dateOfBirth ? new Date(d.dateOfBirth) : null,
-              nationality: d.nationality,
-              stateOfOrigin: d.stateOfOrigin,
-              maritalStatus: d.maritalStatus,
-              bvn: d.bvn,
-              nin: d.nin,
-              idType: d.idType,
-              idNumber: d.idNumber,
-              idIssueDate: d.idIssueDate ? new Date(d.idIssueDate) : null,
-              idExpiryDate: d.idExpiryDate ? new Date(d.idExpiryDate) : null,
+              firstName: d.firstName!,
+              lastName: d.lastName!,
+              ...directorFields(d),
             },
           });
           if (d.ref) refToId.set(d.ref, created.id);
         }
       }
 
-      // Document replace. Same semantics — DIRECTOR-scoped docs resolve
-      // scopeRefId from the ref→id map built above. If the caller is
-      // patching documents WITHOUT also patching directors, DIRECTOR-scoped
-      // docs must already use real existing director ids (we don't try to
-      // guess across calls).
-      if (documentsPatch !== undefined) {
-        await tx.clientDocument.deleteMany({
-          where: { clientProfileId: profile.id },
-        });
-        if (documentsPatch.length) {
-          await tx.clientDocument.createMany({
-            data: documentsPatch.map((doc) => ({
+      // Documents: merge by id. DIRECTOR-scoped ones name a new director by
+      // its ref, or an existing one by id.
+      for (const doc of documentsPatch ?? []) {
+        const scopeRefId =
+          doc.directorRef !== undefined
+            ? (refToId.get(doc.directorRef) ?? doc.directorRef)
+            : undefined;
+        if (doc.id && doc.remove) {
+          await tx.clientDocument.delete({ where: { id: doc.id } });
+        } else if (doc.id) {
+          await tx.clientDocument.update({
+            where: { id: doc.id },
+            data: {
+              ...(doc.type !== undefined && { type: doc.type }),
+              ...(doc.scope !== undefined && { scope: doc.scope }),
+              ...(doc.scope !== undefined &&
+                doc.scope !== 'DIRECTOR' && { scopeRefId: null }),
+              ...(scopeRefId !== undefined && { scopeRefId }),
+              ...(doc.url !== undefined && { url: doc.url }),
+              ...(doc.fileName !== undefined && { fileName: doc.fileName }),
+              ...(doc.fileSize !== undefined && { fileSize: doc.fileSize }),
+              ...(doc.mimeType !== undefined && { mimeType: doc.mimeType }),
+            },
+          });
+        } else if (!doc.remove) {
+          await tx.clientDocument.create({
+            data: {
               tenantId,
               clientProfileId: profile.id,
-              type: doc.type,
-              scope: doc.scope,
+              type: doc.type!,
+              scope: doc.scope!,
               scopeRefId:
-                doc.scope === 'DIRECTOR' && doc.directorRef
-                  ? (refToId.get(doc.directorRef) ?? doc.directorRef)
-                  : null,
-              url: doc.url,
+                doc.scope === 'DIRECTOR' ? (scopeRefId ?? null) : null,
+              url: doc.url!,
               fileName: doc.fileName,
               fileSize: doc.fileSize,
               mimeType: doc.mimeType,
-            })),
+            },
           });
         }
       }
     });
+
+    // A changed bank account is where the client's money would go, so the
+    // client is told (AUD-01).
+    if (bankFields.length) {
+      void this.notifications
+        .notifyUser(clientUserId, {
+          tenantId,
+          type: 'BANK_DETAILS_CHANGED',
+          title: 'Your bank details were changed',
+          body: 'Your bank details on file were changed by your warehouse. If you did not ask for this, contact your warehouse straight away.',
+          relatedEntityType: 'client',
+          relatedEntityId: clientUserId,
+        })
+        .catch(() => undefined);
+    }
 
     return this.getClient(tenantId, clientUserId, managerUserId);
   }
@@ -3060,27 +3651,87 @@ export class WarehouseManagerService {
   }
 
   /**
-   * Issue a 2FA OTP for an on-behalf transaction. The OTP is sent to the
-   * CLIENT's registered channel — the WM then asks the client to read the
-   * code back so they can complete the create-on-behalf submission.
+   * Issue the depositor's OTP for an on-behalf withdrawal, trade or loan.
+   * The OTP is sent to the CLIENT's registered channel, whatever their 2FA
+   * setting (AZ-08) — the WM then asks the client to read the code back so
+   * they can complete the create-on-behalf submission. The code works for
+   * this one receipt, and the email says what it approves.
    *
-   * Two scope checks:
-   *  1. The target client must be in the WM's scope (same warehouse roster).
-   *  2. SecurityService.requestTransactionOtp returns a generic success
-   *     either way, so the WM can't probe to learn whether a given client
-   *     has 2FA on.
+   * The client and the receipt must both be in the WM's scope, and the
+   * receipt must be the client's.
    */
   async requestClientTransactionOtp(
     tenantId: string,
     managerUserId: string,
     clientUserId: string,
-    purpose: TransactionOtpPurpose,
+    dto: {
+      purpose: TransactionOtpPurpose;
+      resourceId: string;
+      quantity?: number;
+      pricePerUnit?: number;
+      amount?: number;
+    },
   ) {
+    // The code approves the terms as well as the receipt (AZ-08), so they
+    // must be named when it's asked for.
+    const needed = {
+      WITHDRAWAL: 'quantity',
+      TRADE: 'pricePerUnit',
+      LOAN: 'amount',
+    }[dto.purpose as 'WITHDRAWAL' | 'TRADE' | 'LOAN'] as
+      | 'quantity'
+      | 'pricePerUnit'
+      | 'amount'
+      | undefined;
+    if (needed && dto[needed] === undefined) {
+      throw new BadRequestException(
+        `${needed} is required: the client's code approves it, and a code asked for other terms won't work.`,
+      );
+    }
     await this.assertClientInScope(tenantId, clientUserId);
+    await this.assertReceiptInScope(tenantId, dto.resourceId);
+    const [receipt, manager] = await Promise.all([
+      this.prisma.receipt.findFirst({
+        where: { id: dto.resourceId, tenantId, clientId: clientUserId },
+        select: {
+          receiptNumber: true,
+          quantity: true,
+          commodity: { select: { name: true, unitOfMeasure: true } },
+          warehouse: { select: { name: true } },
+        },
+      }),
+      this.prisma.user.findUnique({
+        where: { id: managerUserId },
+        select: { firstName: true, lastName: true },
+      }),
+    ]);
+    if (!receipt) throw new NotFoundException('Receipt not found');
+    const unit = unitLabel(receipt.commodity.unitOfMeasure);
+    const lot = `your receipt ${receipt.receiptNumber} (${receipt.commodity.name}) at ${receipt.warehouse.name}`;
+    let action: string;
+    let binding: string;
+    if (dto.purpose === 'TRADE') {
+      const total = receipt.quantity.mul(dto.pricePerUnit!);
+      action = `listing ${lot} for trade at ${naira(dto.pricePerUnit!)} per ${unit.one}, ${naira(total)} for all ${receipt.quantity.toString()} ${unit.many}`;
+      binding = onBehalfBinding(dto.resourceId, {
+        pricePerUnit: dto.pricePerUnit,
+      });
+    } else if (dto.purpose === 'LOAN') {
+      action = `a loan of ${naira(dto.amount!)} against ${lot}`;
+      binding = onBehalfBinding(dto.resourceId, { amount: dto.amount });
+    } else {
+      action = `a withdrawal of ${dto.quantity} ${unit.many} from ${lot}`;
+      binding = onBehalfBinding(dto.resourceId, { quantity: dto.quantity });
+    }
+    const who = [manager?.firstName, manager?.lastName]
+      .filter(Boolean)
+      .join(' ');
     return this.security.requestTransactionOtp({
       userId: clientUserId,
-      purpose,
+      purpose: dto.purpose,
       requestedByUserId: managerUserId,
+      resourceId: binding,
+      detail: `${action}, requested by warehouse manager ${who}`,
     });
   }
 
@@ -3122,7 +3773,12 @@ export class WarehouseManagerService {
     tenantId: string,
     clientUserId: string,
     managerUserId: string,
-    dto: { receiptId: string; pricePerUnit?: number; pin?: string; otp?: string },
+    dto: {
+      receiptId: string;
+      pricePerUnit: number;
+      pin?: string;
+      otp?: string;
+    },
   ) {
     await this.assertClientInScope(tenantId, clientUserId);
     await this.assertReceiptInScope(tenantId, dto.receiptId);
@@ -3259,6 +3915,8 @@ export class WarehouseManagerService {
     managerUserId: string,
     actorRoles: string[],
     dto: CreateDepositDto,
+    /** The request's Idempotency-Key, if it sent one (S-8, P2-14). */
+    idempotencyKey?: string,
   ) {
     await this.assertWarehouseScope(
       tenantId,
@@ -3266,6 +3924,9 @@ export class WarehouseManagerService {
       dto.warehouseId,
       actorRoles,
     );
+    const dateOfDeposit = dto.dateOfDeposit
+      ? depositDateFrom(dto.dateOfDeposit)
+      : new Date();
 
     const client = await this.prisma.user.findFirst({
       where: {
@@ -3356,11 +4017,23 @@ export class WarehouseManagerService {
       include: { gradingParameters: true },
     });
     if (!commodity) throw new NotFoundException('Commodity not found');
+    assertQuantityForUnit(dto.quantity, commodity.unitOfMeasure);
     if (!commodity.gradingParameters.length) {
       throw new BadRequestException(
         'This commodity has no grading parameters configured — cannot deposit',
       );
     }
+    // Goods must be priceable when they leave (FEE-03, decision D-5): a
+    // storage fee policy has to cover this warehouse and commodity, and be
+    // able to price it, before they come in. Otherwise
+    // STORAGE_FEE_POLICY_MISSING or FEE_POLICY_UNIT_MISMATCH, as a
+    // withdrawal would get.
+    const feePolicy = await this.storageFees.resolvePolicy(
+      tenantId,
+      dto.warehouseId,
+      dto.commodityId,
+    );
+    assertPriceable(feePolicy.feeType, measureOf(commodity));
 
     // measurements come keyed by grading-parameter id → resolve to names
     // (the scorer is name-keyed; names are unique per commodity).
@@ -3396,9 +4069,7 @@ export class WarehouseManagerService {
       throw new BadRequestException(e.message);
     }
     if (scored.computedGrade === 'REJECTED') {
-      throw new BadRequestException(
-        `Commodity fails grading and cannot be deposited. Failing: ${(scored.failingParameters ?? []).join(', ')}`,
-      );
+      throw gradingFailed(scored.failingParameters);
     }
 
     const receipt = await this.ledger.deposit({
@@ -3408,9 +4079,13 @@ export class WarehouseManagerService {
       warehouseId: dto.warehouseId,
       quantity: dto.quantity,
       grade: dto.grade ?? scored.computedGrade,
-      dateOfDeposit: dto.dateOfDeposit ? new Date(dto.dateOfDeposit) : new Date(),
+      dateOfDeposit,
       actorUserId: managerUserId,
-      idempotencyKey: `MANAGER_DEPOSIT:${randomUUID()}`,
+      // A retried request with the same key gets the deposit already made,
+      // even if the response cache missed it (S-8, P2-14).
+      idempotencyKey: `MANAGER_DEPOSIT:${
+        idempotencyKey ? `${managerUserId}:${idempotencyKey}` : randomUUID()
+      }`,
       gradingScores: {
         measurementsById: dto.measurements,
         computedGrade: scored.computedGrade,
@@ -3535,6 +4210,7 @@ export class WarehouseManagerService {
   }) {
     const { tenantId, receipt, dto, actorUserId, actorKind } = args;
     const isPending = receipt.status === 'PENDING_APPROVAL';
+    if (dto.dateOfDeposit) depositDateFrom(dto.dateOfDeposit);
 
     // Resolve the destination commodity. If commodityId is changing, look
     // up the new commodity (need its grading params for re-score + unit/bag
@@ -3547,6 +4223,16 @@ export class WarehouseManagerService {
       });
       if (!c) throw new BadRequestException('commodityId is not valid for this tenant.');
       destCommodity = c;
+    }
+    // The quantity must suit the (possibly new) commodity's unit (INT-03).
+    if (
+      dto.quantity !== undefined ||
+      destCommodity.id !== receipt.commodityId
+    ) {
+      assertQuantityForUnit(
+        dto.quantity ?? receipt.quantity,
+        destCommodity.unitOfMeasure,
+      );
     }
 
     // If the warehouse is changing (PENDING only), make sure the destination
@@ -3615,9 +4301,7 @@ export class WarehouseManagerService {
         throw new BadRequestException(e.message);
       }
       if (scored.computedGrade === 'REJECTED') {
-        throw new BadRequestException(
-          `Edited measurements fail grading. Failing: ${(scored.failingParameters ?? []).join(', ')}`,
-        );
+        throw gradingFailed(scored.failingParameters);
       }
       nextScores = {
         measurementsById: dto.measurements,
@@ -3684,9 +4368,22 @@ export class WarehouseManagerService {
     }
 
     const updated = await this.prisma.$transaction(async (tx) => {
-      const u = await tx.receipt.update({
-        where: { id: receipt.id },
+      // Only if the receipt is still in the state these edit rules were
+      // checked against: an approval landing mid-edit must not let a
+      // pending-only change (e.g. quantity) reach an ACTIVE receipt.
+      const moved = await tx.receipt.updateMany({
+        where: { id: receipt.id, status: receipt.status },
         data: updateData,
+      });
+      if (moved.count === 0) {
+        throw new ConflictException({
+          code: 'RECEIPT_CHANGED',
+          message:
+            'This receipt was approved or changed while you were editing it. Reload it and try again.',
+        });
+      }
+      const u = await tx.receipt.findUniqueOrThrow({
+        where: { id: receipt.id },
       });
       await tx.activityLog.create({
         data: {

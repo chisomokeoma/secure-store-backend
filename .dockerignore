@@ -1,0 +1,15 @@
+# Never in an image: local secrets and data (OPS-11).
+.env
+.env.*
+!.env.example
+uploads
+# Rebuilt inside the image.
+node_modules
+dist
+coverage
+# Not needed to run the API.
+.git
+.github
+docs
+test
+*.md

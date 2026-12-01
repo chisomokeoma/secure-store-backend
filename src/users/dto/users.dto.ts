@@ -1,4 +1,10 @@
-import { IsString, IsNotEmpty, MinLength, IsOptional } from 'class-validator';
+import {
+  IsBoolean,
+  IsString,
+  IsNotEmpty,
+  MinLength,
+  IsOptional,
+} from 'class-validator';
 
 export class UpdateProfileDto {
   @IsOptional()
@@ -59,4 +65,25 @@ export class ChangePasswordDto {
 export class UserPreferencesDto {
   emailNotifications!: boolean;
   smsNotifications!: boolean;
+}
+
+export class UpdateUserPreferencesDto {
+  @IsOptional()
+  @IsBoolean()
+  emailNotifications?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  smsNotifications?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  inAppNotifications?: boolean;
+}
+
+/** POST /users/me/accept-terms: the version the person was shown (S-3). */
+export class AcceptTermsDto {
+  @IsString()
+  @IsNotEmpty()
+  version!: string;
 }

@@ -45,6 +45,12 @@ export class LiensFinancierController {
   @ApiQuery({ name: 'commodity', required: false })
   @ApiQuery({ name: 'page', required: false })
   @ApiQuery({ name: 'limit', required: false })
+  @ApiQuery({
+    name: 'search',
+    required: false,
+    description:
+      'Words that must each match the client, the receipt number or the warehouse.',
+  })
   listFinancierLiens(
     @CurrentUser('id') userId: string,
     @Query('status') status?: string,
@@ -53,6 +59,7 @@ export class LiensFinancierController {
     @Query('commodity') commodity?: string,
     @Query('page') page?: string,
     @Query('limit') limit?: string,
+    @Query('search') search?: string,
   ) {
     return this.service.listFinancierLiens(userId, {
       status,
@@ -61,6 +68,7 @@ export class LiensFinancierController {
       commodity,
       page,
       limit,
+      search,
     });
   }
 

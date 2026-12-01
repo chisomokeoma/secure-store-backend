@@ -18,7 +18,8 @@ import { JwtAuthGuard } from '../auth/jwt.guard';
 import { RolesGuard } from '../auth/roles.guard';
 import { Roles } from '../auth/roles.decorator';
 import { CurrentUser } from '../common/decorators/user.decorator';
-import { ClientScopeId } from '../common/decorators/client-scope-id.decorator';
+import { ReadScope } from '../common/access-scope';
+import type { AccessScope } from '../common/access-scope';
 
 @ApiTags('Dashboard')
 @ApiBearerAuth()
@@ -30,7 +31,7 @@ export class DashboardController {
   // -- General Dashboard Endpoints (accessible to all authenticated users) --
 
   @Get('summary')
-  @Roles('TENANT_ADMIN', 'GLOBAL_ADMIN')
+  @Roles('TENANT_ADMIN')
   @UseGuards(RolesGuard)
   @ApiOperation({ summary: 'Get high-level dashboard metrics (Tenant Admin)' })
   @ApiResponse({ status: 200, type: DashboardSummaryDto })
@@ -41,48 +42,48 @@ export class DashboardController {
   @Get('commodity-breakdown')
   @ApiOperation({
     summary:
-      "Stock breakdown by commodity. Auto-scoped to the caller's own receipts when the active role is CLIENT; tenant-wide when the caller is a privileged role (TENANT_ADMIN / GLOBAL_ADMIN / WAREHOUSE_MANAGER).",
+      "Stock breakdown by commodity, one row per commodity with its unit (quantities in different units don't add up): a client's own receipts, a warehouse manager's assigned warehouses, or the whole organisation for tenant admins.",
   })
   @ApiResponse({ status: 200, type: [CommodityBreakdownDto] })
   getCommodityBreakdown(
     @CurrentUser('tenantId') tenantId: string,
-    @ClientScopeId() forClientId: string | undefined,
+    @ReadScope() scope: AccessScope,
   ) {
-    return this.dashboardService.getCommodityBreakdown(tenantId, forClientId);
+    return this.dashboardService.getCommodityBreakdown(tenantId, scope);
   }
 
   @Get('activity-trend')
   @ApiOperation({
     summary:
-      "Deposit/withdrawal trends over time. Auto-scoped to the caller's own activity when CLIENT; tenant-wide otherwise.",
+      "Deposit/withdrawal trends over time: a client's own activity, a warehouse manager's warehouses, or the whole organisation for admins.",
   })
   @ApiQuery({ name: 'range', enum: ['7d', '1m', '6m', '1y'], required: false })
   @ApiResponse({ status: 200, type: [ActivityTrendDto] })
   getActivityTrend(
     @CurrentUser('tenantId') tenantId: string,
-    @ClientScopeId() forClientId: string | undefined,
+    @ReadScope() scope: AccessScope,
     @Query('range') range: '7d' | '1m' | '6m' | '1y' = '6m',
   ) {
-    return this.dashboardService.getActivityTrend(tenantId, range, forClientId);
+    return this.dashboardService.getActivityTrend(tenantId, range, scope);
   }
 
   @Get('recent-activities')
   @ApiOperation({
     summary:
-      "Unified recent activity feed. Auto-scoped to the caller's own activity when CLIENT; tenant-wide otherwise.",
+      "Unified recent activity feed: a client's own activity, a warehouse manager's warehouses, or the whole organisation for admins.",
   })
   @ApiResponse({ status: 200, type: [RecentActivityDto] })
   getRecentActivities(
     @CurrentUser('tenantId') tenantId: string,
-    @ClientScopeId() forClientId: string | undefined,
+    @ReadScope() scope: AccessScope,
   ) {
-    return this.dashboardService.getRecentActivities(tenantId, forClientId);
+    return this.dashboardService.getRecentActivities(tenantId, scope);
   }
 
   // -- Admin-only Drill-down Endpoints --
 
   @Get('clients/:id/summary')
-  @Roles('TENANT_ADMIN', 'GLOBAL_ADMIN')
+  @Roles('TENANT_ADMIN')
   @UseGuards(RolesGuard)
   @ApiOperation({
     summary: 'Get detailed summary for a specific client (Admin only)',
@@ -96,7 +97,7 @@ export class DashboardController {
   }
 
   @Get('commodities/:id/summary')
-  @Roles('TENANT_ADMIN', 'GLOBAL_ADMIN')
+  @Roles('TENANT_ADMIN')
   @UseGuards(RolesGuard)
   @ApiOperation({
     summary: 'Get detailed summary for a specific commodity (Admin only)',

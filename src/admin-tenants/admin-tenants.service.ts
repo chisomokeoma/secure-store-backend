@@ -1,18 +1,24 @@
 import {
   Injectable,
+  Logger,
   NotFoundException,
   BadRequestException,
   ConflictException,
 } from '@nestjs/common';
-import * as bcrypt from 'bcrypt';
-import { randomInt } from 'node:crypto';
 import { PrismaService } from '../prisma/prisma.service';
+import { SessionsService } from '../sessions/sessions.service';
+import {
+  PasswordLinksService,
+  SentLink,
+} from '../password-links/password-links.service';
+import { StorageService } from '../storage/storage.service';
 import { EmailService } from '../email/email.service';
 import { NotificationsService } from '../notifications/notifications.service';
 import { CommodityPricesService } from '../commodity-prices/commodity-prices.service';
 import {
   CreateTenantDto,
   SuspendTenantDto,
+  TenantFirstAdminDto,
 } from './dto/admin-tenants.dto';
 import {
   LienStatus,
@@ -45,11 +51,16 @@ import { sumInMt } from '../common/unit-conversion';
  */
 @Injectable()
 export class AdminTenantsService {
+  private readonly log = new Logger(AdminTenantsService.name);
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly email: EmailService,
     private readonly notifications: NotificationsService,
     private readonly commodityPrices: CommodityPricesService,
+    private readonly storage: StorageService,
+    private readonly sessions: SessionsService,
+    private readonly links: PasswordLinksService,
   ) {}
 
   // ─── Helpers ────────────────────────────────────────────────────────────
@@ -75,17 +86,6 @@ export class AdminTenantsService {
     throw new ConflictException(
       'Cannot generate a unique login email for this name combination',
     );
-  }
-
-  private generateTempPassword(): string {
-    const upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
-    const lower = 'abcdefghjkmnpqrstuvwxyz';
-    const digits = '23456789';
-    const symbols = '!@#$%&';
-    const all = upper + lower + digits + symbols;
-    const pick = (chars: string) => chars[randomInt(chars.length)];
-    const rest = Array.from({ length: 8 }, () => pick(all)).join('');
-    return pick(upper) + pick(lower) + pick(digits) + pick(symbols) + rest;
   }
 
   private async requireTenantAdminRole() {
@@ -134,45 +134,114 @@ export class AdminTenantsService {
     return candidate;
   }
 
-  private fireInvite(args: {
-    tenantId: string;
-    userId: string;
-    firstName: string;
-    realEmail: string;
-    loginEmail: string;
-    tempPassword: string;
-    tenantName: string;
-  }) {
-    const signInUrl =
-      (process.env.FRONTEND_URL ?? 'http://localhost:3001').replace(
-        /\/+$/,
-        '',
-      ) + '/login';
-    void this.email
-      .sendWelcomeEmail({
-        to: args.realEmail,
-        firstName: args.firstName,
-        loginEmail: args.loginEmail,
-        tempPassword: args.tempPassword,
-        clientCode: args.tenantName,
-        signInUrl,
+  /**
+   * Emails a new tenant admin the link to set their password (SEC-09), and
+   * notifies them in the app. A failed send leaves the account in place;
+   * the global admin can send a new link (POST /admin/users/:id/password-reset).
+   */
+  private async invite(
+    tenantId: string,
+    user: {
+      id: string;
+      email: string;
+      contactEmail: string | null;
+      firstName: string;
+    },
+    tenantName: string,
+  ): Promise<SentLink | null> {
+    const sent = await this.links
+      .sendInvite(user, {
+        invitedBy: 'SecureStore',
+        reference: { label: 'Organisation', value: tenantName },
       })
-      .catch(() => undefined);
+      .catch((err: Error) => {
+        this.log.error(
+          `Invite for tenant admin ${user.id} not sent: ${err.message}`,
+        );
+        return null;
+      });
     void this.notifications
-      .notifyUser(args.userId, {
-        tenantId: args.tenantId,
+      .notifyUser(user.id, {
+        tenantId,
         type: 'CLIENT_CREDENTIALS_ISSUED',
-        title: `Welcome to SecureStore — your ${args.tenantName} admin account is live`,
-        body: `Sign in with ${args.loginEmail} and rotate your temporary password on first entry.`,
+        title: `Welcome to SecureStore — your ${tenantName} admin account is live`,
+        body: `Sign in with ${user.email}, once you've set your password from the email we sent.`,
         relatedEntityType: 'tenant',
-        relatedEntityId: args.tenantId,
+        relatedEntityId: tenantId,
       })
       .catch(() => undefined);
+    return sent;
+  }
+
+  /**
+   * Another tenant admin for an existing organisation (FLOW-09), made the
+   * same way as the first one at onboarding.
+   */
+  async addTenantAdmin(
+    tenantId: string,
+    dto: TenantFirstAdminDto,
+    callerUserId: string,
+  ) {
+    const tenant = await this.prisma.tenant.findUnique({
+      where: { id: tenantId },
+      select: { id: true, name: true },
+    });
+    if (!tenant) throw new NotFoundException('Tenant not found');
+    const taRole = await this.requireTenantAdminRole();
+    const loginEmail = await this.deriveLoginEmail(dto.firstName, dto.lastName);
+    // Nobody knows this password: the admin sets theirs from the invite.
+    const password = await this.links.unknowablePasswordHash();
+    const user = await this.prisma.$transaction(async (tx) => {
+      const user = await tx.user.create({
+        data: {
+          tenantId: tenant.id,
+          email: loginEmail,
+          password,
+          firstName: dto.firstName,
+          lastName: dto.lastName,
+          contactEmail: dto.email,
+          status: UserStatus.ACTIVE,
+          roles: { create: { roleId: taRole.id } },
+        },
+        select: {
+          id: true,
+          firstName: true,
+          lastName: true,
+          email: true,
+          contactEmail: true,
+        },
+      });
+      await tx.activityLog.create({
+        data: {
+          tenantId: tenant.id,
+          userId: callerUserId,
+          action: 'tenant.admin_added',
+          entityType: 'USER',
+          entityId: user.id,
+          description: `${user.firstName} ${user.lastName} was added as a tenant admin of ${tenant.name}`,
+          metadata: { severity: 'WARNING' } as Prisma.InputJsonValue,
+        },
+      });
+      return user;
+    });
+    const invite = await this.invite(tenant.id, user, tenant.name);
+    return { user, credentials: { email: loginEmail }, invite };
   }
 
   // ─── Create ─────────────────────────────────────────────────────────────
 
-  async createTenant(dto: CreateTenantDto) {
+  async createTenant(
+    dto: CreateTenantDto,
+    callerTenantId: string,
+    callerUserId: string,
+  ) {
+    // A stored logo link is fetched with the viewer's bearer token, so it
+    // must be an image this platform issued (see assertOwnedUpload).
+    const logoUrl = await this.storage.acceptDocumentUrl(dto.logoUrl, {
+      kinds: ['PROFILE_PHOTO', 'WAREHOUSE_PHOTO', 'OTHER'],
+      tenantId: callerTenantId,
+    });
+
     // 1. Global name uniqueness first (409 with structured code).
     const nameClash = await this.prisma.tenant.findFirst({
       where: { name: dto.name },
@@ -209,8 +278,8 @@ export class AdminTenantsService {
       dto.firstAdmin.firstName,
       dto.firstAdmin.lastName,
     );
-    const tempPassword = this.generateTempPassword();
-    const hashedPassword = await bcrypt.hash(tempPassword, 10);
+    // Nobody knows this password: the admin sets theirs from the invite.
+    const hashedPassword = await this.links.unknowablePasswordHash();
 
     // 4. Atomic transaction: tenant + first admin + role linkage.
     const { tenant, user } = await this.prisma.$transaction(async (tx) => {
@@ -221,7 +290,7 @@ export class AdminTenantsService {
           contactEmail: dto.contactEmail,
           phoneNumber: dto.phoneNumber,
           address: dto.address,
-          logoUrl: dto.logoUrl ?? null,
+          logoUrl: logoUrl ?? null,
           status: TenantStatus.ACTIVE,
           type: dto.type ?? TenantType.EXTERNAL,
         },
@@ -238,27 +307,12 @@ export class AdminTenantsService {
           roles: { create: { roleId: taRole.id } },
         },
       });
-      return { tenant, user };
-    });
-
-    this.fireInvite({
-      tenantId: tenant.id,
-      userId: user.id,
-      firstName: user.firstName,
-      realEmail: user.contactEmail!,
-      loginEmail,
-      tempPassword,
-      tenantName: tenant.name,
-    });
-
-    // 5. Emit tenant.created activity so the GA System Activity feed
-    //    picks it up. Best-effort — a log write failure doesn't roll
-    //    back the create.
-    void this.prisma.activityLog
-      .create({
+      // tenant.created for the GA System Activity feed, with the admin who
+      // onboarded it, written with the tenant (AUD-01).
+      await tx.activityLog.create({
         data: {
           tenantId: tenant.id,
-          userId: null,
+          userId: callerUserId,
           action: 'tenant.created',
           entityType: 'TENANT',
           entityId: tenant.id,
@@ -272,16 +326,17 @@ export class AdminTenantsService {
             },
           } as Prisma.InputJsonValue,
         },
-      })
-      .catch(() => undefined);
+      });
+      return { tenant, user };
+    });
+
+    const invite = await this.invite(tenant.id, user, tenant.name);
 
     const item = await this.loadAdminItem(tenant.id);
     return {
       tenant: item,
-      credentials: {
-        email: loginEmail,
-        temporaryPassword: tempPassword,
-      },
+      credentials: { userId: user.id, email: loginEmail },
+      invite,
     };
   }
 
@@ -462,6 +517,7 @@ export class AdminTenantsService {
         firstName: true,
         lastName: true,
         email: true,
+        contactEmail: true,
         managerCode: true,
         status: true,
         createdAt: true,
@@ -486,6 +542,9 @@ export class AdminTenantsService {
         firstName: u.firstName,
         lastName: u.lastName,
         email: u.email,
+        // Where resets and notices go; the global admin can correct it
+        // (FLOW-09).
+        contactEmail: u.contactEmail,
         managerCode: u.managerCode,
         status: u.status,
         role: primaryRole,
@@ -603,7 +662,7 @@ export class AdminTenantsService {
 
   // ─── Suspend / Reactivate ───────────────────────────────────────────────
 
-  async suspendTenant(id: string, dto: SuspendTenantDto) {
+  async suspendTenant(id: string, dto: SuspendTenantDto, actorUserId: string) {
     const tenant = await this.prisma.tenant.findUnique({ where: { id } });
     if (!tenant) throw new NotFoundException('Tenant not found');
     // Defensive: INTERNAL tenants (SecureStore's own operations) cannot
@@ -620,52 +679,76 @@ export class AdminTenantsService {
       // Idempotent: already suspended → return current state.
       return this.projectAdminItem(tenant);
     }
-    const updated = await this.prisma.tenant.update({
-      where: { id },
-      data: { status: TenantStatus.SUSPENDED },
-    });
-
-    void this.prisma.activityLog
-      .create({
+    // Who suspended it, and why, written with it (AUD-01).
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const updated = await tx.tenant.update({
+        where: { id },
+        data: { status: TenantStatus.SUSPENDED },
+      });
+      await tx.activityLog.create({
         data: {
           tenantId: id,
+          userId: actorUserId,
           action: 'tenant.suspended',
           entityType: 'TENANT',
           entityId: id,
           description: dto.reason
             ? `${tenant.name} was suspended: ${dto.reason}`
             : `${tenant.name} was suspended`,
-          metadata: { severity: 'WARNING', reason: dto.reason ?? null } as Prisma.InputJsonValue,
+          metadata: {
+            severity: 'WARNING',
+            reason: dto.reason ?? null,
+          } as Prisma.InputJsonValue,
         },
-      })
-      .catch(() => undefined);
+      });
+      // Its staff can't sign in while suspended (AZ-06), and are signed
+      // out now too. Clients keep their sessions: their goods stay theirs.
+      const staff = await tx.user.findMany({
+        where: {
+          tenantId: id,
+          roles: {
+            some: {
+              role: { name: { in: ['TENANT_ADMIN', 'WAREHOUSE_MANAGER'] } },
+            },
+          },
+        },
+        select: { id: true },
+      });
+      await this.sessions.endAllFor(
+        staff.map((u) => u.id),
+        'TENANT_SUSPENDED',
+        { tx },
+      );
+      return updated;
+    });
 
     return this.projectAdminItem(updated);
   }
 
-  async reactivateTenant(id: string) {
+  async reactivateTenant(id: string, actorUserId: string) {
     const tenant = await this.prisma.tenant.findUnique({ where: { id } });
     if (!tenant) throw new NotFoundException('Tenant not found');
     if (tenant.status === TenantStatus.ACTIVE) {
       return this.projectAdminItem(tenant);
     }
-    const updated = await this.prisma.tenant.update({
-      where: { id },
-      data: { status: TenantStatus.ACTIVE },
-    });
-
-    void this.prisma.activityLog
-      .create({
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const updated = await tx.tenant.update({
+        where: { id },
+        data: { status: TenantStatus.ACTIVE },
+      });
+      await tx.activityLog.create({
         data: {
           tenantId: id,
+          userId: actorUserId,
           action: 'tenant.reactivated',
           entityType: 'TENANT',
           entityId: id,
           description: `${tenant.name} was reactivated`,
           metadata: { severity: 'INFO' } as Prisma.InputJsonValue,
         },
-      })
-      .catch(() => undefined);
+      });
+      return updated;
+    });
 
     return this.projectAdminItem(updated);
   }

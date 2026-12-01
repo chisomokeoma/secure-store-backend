@@ -13,7 +13,7 @@ import { CurrentUser } from '../../common/decorators/user.decorator';
 
 @ApiTags('Admin Transactions (Reports)')
 @ApiBearerAuth()
-@Roles('TENANT_ADMIN', 'GLOBAL_ADMIN')
+@Roles('TENANT_ADMIN')
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('admin/transactions')
 export class AdminTransactionsController {
@@ -40,6 +40,11 @@ export class AdminTransactionsController {
   })
   @ApiQuery({ name: 'page', required: false })
   @ApiQuery({ name: 'limit', required: false })
+  @ApiQuery({
+    name: 'search',
+    required: false,
+    description: 'Matches the reference, the client name or the commodity.',
+  })
   getTransactions(
     @CurrentUser('tenantId') tenantId: string,
     @Query('type') type?: string,
@@ -49,11 +54,13 @@ export class AdminTransactionsController {
     @Query('to') to?: string,
     @Query('page') page?: string,
     @Query('limit') limit?: string,
+    @Query('search') search?: string,
   ) {
     return this.service.getTransactions(tenantId, {
       type,
       warehouseId,
       clientId,
+      search,
       from,
       to,
       page,
@@ -77,6 +84,7 @@ export class AdminTransactionsController {
   @ApiQuery({ name: 'warehouseId', required: false })
   @ApiQuery({ name: 'from', required: false })
   @ApiQuery({ name: 'to', required: false })
+  @ApiQuery({ name: 'search', required: false })
   async exportTransactions(
     @CurrentUser('tenantId') tenantId: string,
     @Res() res: any,
@@ -85,11 +93,13 @@ export class AdminTransactionsController {
     @Query('warehouseId') warehouseId?: string,
     @Query('from') from?: string,
     @Query('to') to?: string,
+    @Query('search') search?: string,
   ) {
     const data = await this.service.exportTransactions(tenantId, {
       format,
       type,
       warehouseId,
+      search,
       from,
       to,
     });

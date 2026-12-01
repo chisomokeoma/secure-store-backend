@@ -1,0 +1,70 @@
+# Checks every pull request and push to main (OPS-01): types, build, unit
+# tests, migrations against the schema, the end-to-end suites against
+# throwaway Postgres and Redis, known vulnerabilities in production
+# dependencies, and the image build.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: ss_e2e
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s
+          --health-timeout 3s --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports: ['6379:6379']
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s
+          --health-timeout 3s --health-retries 10
+    env:
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/ss_e2e
+      E2E_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/ss_e2e
+      E2E_REDIS_URL: redis://localhost:6379
+      REDIS_URL: redis://localhost:6379
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci --no-audit --no-fund
+      - run: npx prisma generate
+      - name: Types
+        run: npx tsc --noEmit -p tsconfig.json
+      - name: Build
+        run: npm run build
+      - name: Unit tests
+        run: npx jest
+      - name: Migrate the throwaway database
+        run: npx prisma migrate deploy
+      # Fails (exit 2) when the migrations don't produce schema.prisma.
+      - name: Migrations match the schema
+        run: >-
+          npx prisma migrate diff --from-url "$DATABASE_URL"
+          --to-schema-datamodel prisma/schema.prisma --exit-code
+      - name: End-to-end tests
+        run: npx jest --config ./test/jest-e2e.json --runInBand
+      # High findings remain in the Prisma CLI (deepmerge-ts) until Prisma 7;
+      # anything critical fails the build.
+      - name: Known vulnerabilities
+        run: npm audit --omit=dev --audit-level=critical
+
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the API image
+        run: docker build -f deploy/Dockerfile --target runtime -t secure-store-api:ci .

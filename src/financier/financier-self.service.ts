@@ -8,6 +8,7 @@ import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { CommodityPricesService } from '../commodity-prices/commodity-prices.service';
 import { UpdateFinancierSettingsDto } from '../financier-orgs/dto/financier-orgs.dto';
+import { assertFinancierOrgUsable } from './financier-org-status';
 
 /**
  * The default pledge TTL when no per-org override is set. Sourced from
@@ -50,7 +51,10 @@ export class FinancierSelfService {
    * FinancierOrg. Used at the top of every /financier/* handler. Returns
    * the resolved org for downstream use.
    */
-  async requireFinancierOrg(userId: string) {
+  async requireFinancierOrg(
+    userId: string,
+    opts: { allowSuspended?: boolean } = {},
+  ) {
     const user = await this.prisma.user.findUnique({
       where: { id: userId },
       select: {
@@ -73,13 +77,7 @@ export class FinancierSelfService {
         'This account is not associated with a FinancierOrg',
       );
     }
-    if (user.financierOrg.status === 'SUSPENDED') {
-      throw new ForbiddenException({
-        code: 'FINANCIER_ORG_SUSPENDED',
-        message:
-          'Your organisation is currently suspended. Please contact the tenant administrator.',
-      });
-    }
+    assertFinancierOrgUsable(user.financierOrg, opts);
     return user.financierOrg;
   }
 
@@ -122,6 +120,9 @@ export class FinancierSelfService {
         'This account is not associated with a FinancierOrg',
       );
     }
+    // A suspended bank still sees its profile, so the app can say why
+    // everything else is refused. An offboarded one does not.
+    assertFinancierOrgUsable(user.financierOrg, { allowSuspended: true });
     return {
       user: {
         id: user.id,
@@ -155,7 +156,9 @@ export class FinancierSelfService {
   // move independently of the FE build, we can promote it to the response.
 
   async getSettings(userId: string) {
-    const org = await this.requireFinancierOrg(userId);
+    const org = await this.requireFinancierOrg(userId, {
+      allowSuspended: true,
+    });
     return {
       pledgeTtlDays: org.pledgeTtlDays,
       isDefault: org.pledgeTtlDays === null,
@@ -205,7 +208,9 @@ export class FinancierSelfService {
    * Phase 6 wires the recentActivity feed to the real audit stream.
    */
   async getDashboard(userId: string) {
-    const org = await this.requireFinancierOrg(userId);
+    const org = await this.requireFinancierOrg(userId, {
+      allowSuspended: true,
+    });
 
     // Load everything the dashboard needs in parallel. The heaviest query
     // is the liens-with-relations load (bounded by count of active liens
@@ -252,6 +257,9 @@ export class FinancierSelfService {
               warehouseId: true,
               commodity: { select: { name: true, unitOfMeasure: true } },
               warehouse: { select: { id: true, name: true } },
+              // Names repeat across organisations (FLOW-01), so rows carry
+              // the organisation too.
+              tenant: { select: { name: true } },
             },
           },
         },
@@ -295,7 +303,10 @@ export class FinancierSelfService {
     const commodityBuckets = new Map<
       string,
       {
+        commodityId: string;
         commodity: string;
+        tenantId: string;
+        tenantName: string;
         unit: string;
         quantity: Prisma.Decimal;
         value: Prisma.Decimal;
@@ -312,7 +323,10 @@ export class FinancierSelfService {
         ? price.pricePerUnit.mul(lien.remainingQuantity)
         : new Prisma.Decimal(0);
       const bucket = commodityBuckets.get(cid) ?? {
+        commodityId: cid,
         commodity: lien.receipt.commodity.name,
+        tenantId: lien.receipt.tenantId,
+        tenantName: lien.receipt.tenant.name,
         unit: lien.receipt.commodity.unitOfMeasure,
         quantity: new Prisma.Decimal(0),
         value: new Prisma.Decimal(0),
@@ -325,7 +339,13 @@ export class FinancierSelfService {
     // ── Aggregate by warehouse ────────────────────────────────────────
     const warehouseBuckets = new Map<
       string,
-      { warehouseId: string; name: string; lienedValue: Prisma.Decimal }
+      {
+        warehouseId: string;
+        name: string;
+        tenantId: string;
+        tenantName: string;
+        lienedValue: Prisma.Decimal;
+      }
     >();
     for (const lien of activeLiens) {
       const wid = lien.receipt.warehouseId;
@@ -336,6 +356,8 @@ export class FinancierSelfService {
       const bucket = warehouseBuckets.get(wid) ?? {
         warehouseId: wid,
         name: lien.receipt.warehouse.name,
+        tenantId: lien.receipt.tenantId,
+        tenantName: lien.receipt.tenant.name,
         lienedValue: new Prisma.Decimal(0),
       };
       bucket.lienedValue = bucket.lienedValue.add(lineValue);
@@ -363,7 +385,10 @@ export class FinancierSelfService {
         releaseRequests: pendingReleaseRequests,
       },
       byCommodity: [...commodityBuckets.values()].map((b) => ({
+        commodityId: b.commodityId,
         commodity: b.commodity,
+        tenantId: b.tenantId,
+        tenantName: b.tenantName,
         quantity: b.quantity.toString(),
         unit: b.unit,
         value: b.value.toString(),
@@ -371,6 +396,8 @@ export class FinancierSelfService {
       byWarehouse: [...warehouseBuckets.values()].map((b) => ({
         warehouseId: b.warehouseId,
         name: b.name,
+        tenantId: b.tenantId,
+        tenantName: b.tenantName,
         lienedValue: b.lienedValue.toString(),
       })),
       recentActivity,

@@ -2,6 +2,7 @@ import {
   Body,
   Controller,
   Get,
+  Headers,
   HttpCode,
   HttpStatus,
   Param,
@@ -20,6 +21,7 @@ import { JwtAuthGuard } from '../auth/jwt.guard';
 import { RolesGuard } from '../auth/roles.guard';
 import { Roles } from '../auth/roles.decorator';
 import { CurrentUser } from '../common/decorators/user.decorator';
+import { effectiveRoles } from '../common/scope.util';
 import { WarehouseLinksService } from './warehouse-links.service';
 import { RejectWarehouseLinkDto } from '../financier-orgs/dto/financier-orgs.dto';
 
@@ -31,6 +33,9 @@ import { RejectWarehouseLinkDto } from '../financier-orgs/dto/financier-orgs.dto
  * Rejection semantics: PENDING → OFFBOARDED with `decisionReason` set
  * (the FE type enum has no REJECTED state, so rejection folds into
  * OFFBOARDED with the reason capturing intent).
+ *
+ * Decision D-7: a global admin reads every tenant's links but decides
+ * none; the warehouse's own tenant admins approve or reject.
  */
 @ApiTags('Admin — Warehouse Onboarding Requests')
 @ApiBearerAuth()
@@ -43,7 +48,7 @@ export class AdminWarehouseLinksController {
   @Get()
   @ApiOperation({
     summary:
-      "List warehouse-onboarding submissions across the tenant. Defaults to filtering PENDING (the FE queue defaults to 'Awaiting Review'). Each item embeds the financier + warehouse for the FE table.",
+      'List warehouse-onboarding submissions across the tenant (every tenant for a global admin). Filter with `status`. Each item embeds the financier and the warehouse, with its tenant.',
   })
   @ApiQuery({
     name: 'status',
@@ -52,20 +57,37 @@ export class AdminWarehouseLinksController {
   })
   @ApiQuery({ name: 'page', required: false })
   @ApiQuery({ name: 'limit', required: false })
+  @ApiQuery({
+    name: 'financierOrgId',
+    required: false,
+    description: "One bank's links only.",
+  })
+  @ApiQuery({
+    name: 'search',
+    required: false,
+    description: 'Every word must match the bank, the warehouse or its code.',
+  })
   listAdminWarehouseLinks(
     @CurrentUser('tenantId') tenantId: string,
+    @CurrentUser('roles') roles: string[],
+    @Headers('x-active-role') activeRole: string | undefined,
     @Query('status') status?: string,
     @Query('page') page?: string,
     @Query('limit') limit?: string,
+    @Query('financierOrgId') financierOrgId?: string,
+    @Query('search') search?: string,
   ) {
-    return this.service.listAdminWarehouseLinks(tenantId, {
-      status,
-      page,
-      limit,
-    });
+    const asTenantAdmin = effectiveRoles(roles, activeRole).includes(
+      'TENANT_ADMIN',
+    );
+    return this.service.listAdminWarehouseLinks(
+      asTenantAdmin ? tenantId : null,
+      { status, page, limit, financierOrgId, search },
+    );
   }
 
   @Post(':id/approve')
+  @Roles('TENANT_ADMIN')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary:
@@ -81,6 +103,7 @@ export class AdminWarehouseLinksController {
   }
 
   @Post(':id/reject')
+  @Roles('TENANT_ADMIN')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary:

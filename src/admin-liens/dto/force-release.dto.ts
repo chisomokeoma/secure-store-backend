@@ -11,8 +11,8 @@ import {
  * `reason`  — free text; captured on the ForceRelease audit row.
  * `courtOrderDocUrl` — URL of the court order PDF the admin uploaded via
  * POST /storage/upload?kind=COURT_ORDER before hitting this endpoint.
- * The admin controller does NOT re-verify the URL (already validated by
- * the storage layer at upload time); it just persists the reference.
+ * AdminLiensService verifies it is a COURT_ORDER upload from the caller's
+ * organisation and that the file exists before anything is released.
  */
 export class ForceReleaseDto {
   @IsString() @IsNotEmpty() @MinLength(1) @MaxLength(2000) reason!: string;

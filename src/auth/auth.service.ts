@@ -1,26 +1,26 @@
 import {
   Injectable,
   BadRequestException,
+  ForbiddenException,
   Logger,
+  NotFoundException,
+  UnauthorizedException,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { JwtService } from '@nestjs/jwt';
-import { EmailService } from '../email/email.service';
-import { resolveDeliveryEmail } from '../email/email.recipient';
 import * as bcrypt from 'bcrypt';
-import { createHash, randomBytes } from 'node:crypto';
-
-// Reset-token configuration. 30 minutes is a common balance: short enough to
-// limit damage from a leaked link, long enough that the user actually has
-// time to act when the email is delayed.
-const RESET_TOKEN_TTL_MINUTES = 30;
+import { ACCESS_TOKEN_TYP } from './token-config';
+import { passwordMatches } from './password-check';
+import { SessionsService } from '../sessions/sessions.service';
+import { SecurityService } from '../security/security.service';
+import {
+  PasswordLinksService,
+  sha256,
+} from '../password-links/password-links.service';
+import { assertStrongPassword } from '../common/password-policy';
 
 // Bcrypt cost factor. 10 is fine for general web auth.
 const BCRYPT_ROUNDS = 10;
-
-// Minimum password length enforced at the service layer too — the DTO already
-// has @MinLength(6) but defence in depth never hurts.
-const MIN_PASSWORD_LENGTH = 6;
 
 @Injectable()
 export class AuthService {
@@ -29,13 +29,25 @@ export class AuthService {
   constructor(
     private prisma: PrismaService,
     private jwt: JwtService,
-    private email: EmailService,
+    private sessions: SessionsService,
+    private links: PasswordLinksService,
+    private security: SecurityService,
   ) {}
 
   // ── login ────────────────────────────────────────────────────────────────
-  async login(email: string, password: string) {
+  async login(
+    rawEmail: string,
+    password: string,
+    client: { ipAddress?: string; userAgent?: string } = {},
+  ) {
+    // AUTH-02: sign-in emails are stored lower-case (every create path
+    // derives them), so match them the way forgotPassword does.
+    const email = rawEmail.trim().toLowerCase();
     const user = await this.prisma.user.findUnique({
       where: { email },
+      // The password hash is omitted globally (PrismaService); login is one
+      // of the few places allowed to read it.
+      omit: { password: false },
       include: {
         roles: { include: { role: true } },
         // Load tenant status + type. `type` distinguishes INTERNAL
@@ -44,12 +56,26 @@ export class AuthService {
         // gating). Financier users have `tenant` populated too via the
         // platform-tenant placeholder, but they're exempt regardless.
         tenant: { select: { status: true, type: true } },
+        financierOrg: { select: { status: true } },
       },
     });
-    if (!user) throw new BadRequestException('Invalid email or password');
+    // AUTH-02: wrong credentials are 401; a known but blocked account is
+    // 403 with a code (below). An unknown email still costs a bcrypt
+    // comparison, so timing doesn't tell which accounts exist (B-33).
+    if (!(await passwordMatches(password, user?.password)) || !user) {
+      throw new UnauthorizedException('Invalid email or password');
+    }
 
-    const isMatch = await bcrypt.compare(password, user.password);
-    if (!isMatch) throw new BadRequestException('Invalid email or password');
+    // ── Guard 0: the user's bank was offboarded (SEC-08) ──────────────
+    // Offboarding also deactivates the bank's users; checking the bank
+    // names the real reason, and still holds for anyone re-enabled by hand.
+    if (user.financierOrg?.status === 'OFFBOARDED') {
+      throw new ForbiddenException({
+        code: 'ORG_OFFBOARDED',
+        message:
+          'Your organisation has been offboarded. Please contact the platform administrator.',
+      });
+    }
 
     // ── Guard 1: person-level disable ──────────────────────────────────
     // Any GA can flip a user's status via POST /admin/users/:id/disable
@@ -57,7 +83,7 @@ export class AuthService {
     // check applies to EVERY role — even platform users — because
     // person-level disable is universal.
     if (user.status !== 'ACTIVE') {
-      throw new BadRequestException({
+      throw new ForbiddenException({
         code: 'USER_INACTIVE',
         message:
           'Your account has been disabled. Please contact an administrator.',
@@ -91,30 +117,56 @@ export class AuthService {
     const tenantIsExternalAndSuspended =
       user.tenant?.type === 'EXTERNAL' && user.tenant?.status === 'SUSPENDED';
 
-    if (!isPlatformUser && !isClient && tenantIsExternalAndSuspended) {
-      throw new BadRequestException({
-        code: 'TENANT_SUSPENDED',
-        message:
-          'Your organisation is currently suspended. Please contact your platform administrator.',
-      });
+    let tokenRoles = roles;
+    if (!isPlatformUser && tenantIsExternalAndSuspended) {
+      if (!isClient) {
+        throw new ForbiddenException({
+          code: 'TENANT_SUSPENDED',
+          message:
+            'Your organisation is currently suspended. Please contact your platform administrator.',
+        });
+      }
+      // AZ-06: a client who is also staff keeps access to their own goods,
+      // but not the staff roles the suspension is meant to stop.
+      tokenRoles = roles.filter(
+        (r) => r !== 'TENANT_ADMIN' && r !== 'WAREHOUSE_MANAGER',
+      );
     }
 
+    // A server-side session the token belongs to (AUTH-01): signing out,
+    // a new password or a disabled account ends it before the token
+    // expires, and so does idleness (decision D-18).
+    const session = await this.sessions.start({
+      userId: user.id,
+      roles: tokenRoles,
+      ...client,
+    });
     const token = this.jwt.sign(
       {
+        typ: ACCESS_TOKEN_TYP,
         sub: user.id,
+        sid: session.id,
         email: user.email,
-        roles: roles,
+        roles: tokenRoles,
         tenantId: user.tenantId,
       },
-      { expiresIn: '24h' },
+      { expiresIn: session.expiresInSeconds },
     );
+    await this.prisma.user.update({
+      where: { id: user.id },
+      data: { lastLoginAt: new Date() },
+    });
 
     return {
       access_token: token,
+      session: {
+        expiresAt: session.expiresAt,
+        idleTimeoutSeconds: session.idleTimeoutSeconds,
+      },
       user: {
         id: user.id,
         email: user.email,
-        roles: roles,
+        roles: tokenRoles,
         tenantId: user.tenantId,
       },
     };
@@ -147,37 +199,13 @@ export class AuthService {
     });
 
     if (user && user.status === 'ACTIVE') {
-      const rawToken = randomBytes(32).toString('base64url');
-      const tokenHash = this.sha256(rawToken);
-      const expiresAt = new Date(
-        Date.now() + RESET_TOKEN_TTL_MINUTES * 60 * 1000,
-      );
-
-      await this.prisma.$transaction([
-        // Invalidate any previous unused tokens so only the newest link works.
-        this.prisma.passwordResetToken.updateMany({
-          where: {
-            userId: user.id,
-            usedAt: null,
-            expiresAt: { gt: new Date() },
-          },
-          data: { usedAt: new Date() },
-        }),
-        this.prisma.passwordResetToken.create({
-          data: { userId: user.id, tokenHash, expiresAt },
-        }),
-      ]);
-
-      const resetUrl = this.buildResetUrl(rawToken);
-      // resolveDeliveryEmail enforces the system-wide convention: real
-      // contact email if on file, system login alias only as a (logged)
-      // fallback. See src/email/email.recipient.ts.
-      await this.email.sendPasswordResetEmail({
-        to: resolveDeliveryEmail(user),
-        firstName: user.firstName,
-        resetUrl,
-        expiresInMinutes: RESET_TOKEN_TTL_MINUTES,
-      });
+      // The answer stays generic even if the email can't be queued (R-05):
+      // a 503 only for registered addresses would reveal which exist.
+      await this.links
+        .sendReset(user)
+        .catch((err: Error) =>
+          this.log.error(`Reset link not sent: ${err.message}`),
+        );
     } else if (user && user.status !== 'ACTIVE') {
       // Don't issue a reset link to deactivated / suspended accounts, but
       // also don't tell the caller — same generic response.
@@ -196,6 +224,35 @@ export class AuthService {
     };
   }
 
+  /**
+   * A global admin sends a user a link (FLOW-09): how a tenant admin who
+   * lost access gets back in. An account never signed in to gets a new
+   * invite instead of a reset. Returns where it went, masked. Refuses a
+   * disabled account: enable it first.
+   */
+  async sendPasswordResetFor(userId: string) {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: {
+        id: true,
+        email: true,
+        contactEmail: true,
+        firstName: true,
+        status: true,
+        lastLoginAt: true,
+      },
+    });
+    if (!user) throw new NotFoundException('User not found');
+    if (user.status !== 'ACTIVE') {
+      throw new BadRequestException({
+        code: 'USER_INACTIVE',
+        message:
+          'This account is disabled. Enable it before sending a reset link.',
+      });
+    }
+    return this.links.sendFromAdmin(user, { invitedBy: 'SecureStore' });
+  }
+
   // ── reset password ───────────────────────────────────────────────────────
   /**
    * Consumes a reset token. Verifies it exists, isn't already used, and
@@ -204,66 +261,56 @@ export class AuthService {
    * all devices (the security-on-password-change convention).
    */
   async resetPassword(rawToken: string, newPassword: string) {
-    if (newPassword.length < MIN_PASSWORD_LENGTH) {
-      throw new BadRequestException(
-        `Password must be at least ${MIN_PASSWORD_LENGTH} characters`,
-      );
-    }
-    const tokenHash = this.sha256(rawToken);
+    // The same rule as every other new password.
+    assertStrongPassword(newPassword);
+    const tokenHash = sha256(rawToken);
     const record = await this.prisma.passwordResetToken.findUnique({
       where: { tokenHash },
     });
 
     // Same error for "no such token" / "used" / "expired" — don't leak which.
+    const invalid = new BadRequestException(
+      'Reset link is invalid or has expired. Request a new one.',
+    );
     if (!record || record.usedAt || record.expiresAt < new Date()) {
-      throw new BadRequestException(
-        'Reset link is invalid or has expired. Request a new one.',
-      );
+      throw invalid;
     }
 
     const passwordHash = await bcrypt.hash(newPassword, BCRYPT_ROUNDS);
     const now = new Date();
 
-    await this.prisma.$transaction([
-      this.prisma.user.update({
+    await this.prisma.$transaction(async (tx) => {
+      // Spend the link conditionally, so two uses at the same moment can't
+      // both set a password (B-34).
+      const spent = await tx.passwordResetToken.updateMany({
+        where: { id: record.id, usedAt: null, expiresAt: { gt: now } },
+        data: { usedAt: now },
+      });
+      if (spent.count !== 1) throw invalid;
+      await tx.user.update({
         where: { id: record.userId },
         data: { password: passwordHash },
-      }),
-      this.prisma.passwordResetToken.update({
-        where: { id: record.id },
-        data: { usedAt: now },
-      }),
-      // Belt-and-braces: invalidate every OTHER outstanding reset token for
-      // this user so a parallel-issued link can't be used after one wins.
-      this.prisma.passwordResetToken.updateMany({
+      });
+      // Any other outstanding link for this user stops working too.
+      await tx.passwordResetToken.updateMany({
         where: { userId: record.userId, usedAt: null },
         data: { usedAt: now },
-      }),
-      // Revoke active refresh tokens — anyone logged in elsewhere is kicked
-      // out and forced to re-authenticate.
-      this.prisma.refreshToken.updateMany({
-        where: { userId: record.userId, revokedAt: null },
-        data: { revokedAt: now },
-      }),
-    ]);
+      });
+      // End every session: anyone signed in elsewhere, including whoever
+      // knew the old password, has to sign in again (AUTH-01).
+      await this.sessions.endAllFor([record.userId], 'PASSWORD_RESET', { tx });
+    });
+    this.security.notifyOwner(
+      record.userId,
+      'PASSWORD_CHANGED',
+      'Your password was set',
+      'It was set from a link we emailed. Every device signed in to your account was signed out.',
+    );
 
     return {
       success: true,
       message:
         'Password updated. You can now sign in with your new password.',
     };
-  }
-
-  // ── helpers ──────────────────────────────────────────────────────────────
-  private sha256(value: string): string {
-    return createHash('sha256').update(value).digest('hex');
-  }
-
-  private buildResetUrl(token: string): string {
-    const base = (process.env.FRONTEND_URL ?? 'http://localhost:3001').replace(
-      /\/+$/,
-      '',
-    );
-    return `${base}/reset-password?token=${token}`;
   }
 }

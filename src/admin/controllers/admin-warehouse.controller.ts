@@ -14,10 +14,15 @@ import {
   ApiOperation,
   ApiBearerAuth,
   ApiQuery,
-  ApiParam,
-  ApiBody,
 } from '@nestjs/swagger';
 import { AdminWarehouseService } from '../services/admin-warehouse.service';
+import {
+  AssignManagersDto,
+  CreateWarehouseDto,
+  LinkCommodityDto,
+  SetWarehouseCredentialsDto,
+  UpdateWarehouseDto,
+} from '../dto/warehouse.dto';
 import { JwtAuthGuard } from '../../auth/jwt.guard';
 import { RolesGuard } from '../../auth/roles.guard';
 import { Roles } from '../../auth/roles.decorator';
@@ -25,7 +30,7 @@ import { CurrentUser } from '../../common/decorators/user.decorator';
 
 @ApiTags('Admin Warehouses')
 @ApiBearerAuth()
-@Roles('TENANT_ADMIN', 'GLOBAL_ADMIN')
+@Roles('TENANT_ADMIN')
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('admin/warehouses')
 export class AdminWarehouseController {
@@ -113,55 +118,40 @@ export class AdminWarehouseController {
 
   @Post()
   @ApiOperation({ summary: 'Create a new warehouse' })
-  @ApiBody({
-    schema: {
-      type: 'object',
-      required: ['name', 'location'],
-      properties: {
-        name: { type: 'string' },
-        location: { type: 'string' },
-        code: { type: 'string', example: 'WHS-001' },
-        type: { type: 'string', example: 'DRY_GOODS' },
-        state: { type: 'string', example: 'Kano State' },
-        address: { type: 'string' },
-        capacityMt: { type: 'number' },
-        commodityIds: { type: 'array', items: { type: 'string' } },
-        managerIds: { type: 'array', items: { type: 'string' } },
-      },
-    },
-  })
   createWarehouse(
     @CurrentUser('tenantId') tenantId: string,
-    @Body() body: any,
+    @CurrentUser('id') userId: string,
+    @Body() body: CreateWarehouseDto,
   ) {
-    return this.service.createWarehouse(tenantId, body);
+    return this.service.createWarehouse(tenantId, body, userId);
   }
 
   @Patch(':id')
-  @ApiOperation({ summary: 'Update warehouse details' })
+  @ApiOperation({
+    summary:
+      'Update warehouse details. managerIds / commodityIds are additive: listed ones are assigned or linked, nothing is removed.',
+  })
   updateWarehouse(
     @CurrentUser('tenantId') tenantId: string,
+    @CurrentUser('id') userId: string,
     @Param('id') id: string,
-    @Body() body: any,
+    @Body() body: UpdateWarehouseDto,
   ) {
-    return this.service.updateWarehouse(tenantId, id, body);
+    return this.service.updateWarehouse(tenantId, id, body, userId);
   }
 
   @Post(':id/assign-managers')
-  @ApiOperation({ summary: 'Bulk assign managers to a warehouse' })
-  @ApiBody({
-    schema: {
-      type: 'object',
-      properties: { managerIds: { type: 'array', items: { type: 'string' } } },
-    },
+  @ApiOperation({
+    summary:
+      'Bulk assign managers to a warehouse. Each id must be an active warehouse manager of this organisation. Forces a desk password change on the next sign-in when the roster changes.',
   })
   assignManagers(
     @CurrentUser('tenantId') tenantId: string,
     @CurrentUser('id') userId: string,
     @Param('id') id: string,
-    @Body('managerIds') managerIds: string[],
+    @Body() body: AssignManagersDto,
   ) {
-    return this.service.assignManagers(tenantId, id, managerIds, userId);
+    return this.service.assignManagers(tenantId, id, body.managerIds, userId);
   }
 
   @Patch(':id/credentials')
@@ -169,20 +159,10 @@ export class AdminWarehouseController {
     summary:
       "Set or rotate the shared warehouse credential (email + initial password). The initial password is returned ONCE — record it before leaving the page. After this call mustChangePassword=true, so the first sign-in via POST /auth/warehouse-login will force a fresh password. Pass `password` to set an explicit value; omit it to have the server generate a 10-char temp.",
   })
-  @ApiBody({
-    schema: {
-      type: 'object',
-      required: ['email'],
-      properties: {
-        email: { type: 'string', format: 'email' },
-        password: { type: 'string', minLength: 8 },
-      },
-    },
-  })
   setWarehouseCredentials(
     @CurrentUser('tenantId') tenantId: string,
     @Param('id') id: string,
-    @Body() body: { email: string; password?: string },
+    @Body() body: SetWarehouseCredentialsDto,
   ) {
     return this.service.setWarehouseCredentials(tenantId, id, body);
   }
@@ -201,15 +181,12 @@ export class AdminWarehouseController {
 
   @Post(':id/commodities')
   @ApiOperation({ summary: 'Link a commodity to a warehouse' })
-  @ApiBody({
-    schema: { type: 'object', properties: { commodityId: { type: 'string' } } },
-  })
   addCommodity(
     @CurrentUser('tenantId') tenantId: string,
     @Param('id') id: string,
-    @Body('commodityId') commodityId: string,
+    @Body() body: LinkCommodityDto,
   ) {
-    return this.service.addCommodity(tenantId, id, commodityId);
+    return this.service.addCommodity(tenantId, id, body.commodityId);
   }
 
   @Delete(':id/commodities/:commodityId')

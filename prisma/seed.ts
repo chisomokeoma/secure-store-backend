@@ -212,7 +212,10 @@ async function main() {
 
   const commodities: Commodity[] = [];
   for (const c of commoditiesData) {
-    let comm = await prisma.commodity.findUnique({ where: { name: c.name } });
+    // Commodity names are unique per tenant (FLOW-01).
+    let comm = await prisma.commodity.findUnique({
+      where: { tenantId_name: { tenantId: tenant.id, name: c.name } },
+    });
     if (!comm) {
       comm = await prisma.commodity.create({
         data: {

@@ -4,7 +4,11 @@ import {
   BadRequestException,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
+import { SessionsService } from '../sessions/sessions.service';
+import { SecurityService } from '../security/security.service';
+import { maskEmail } from '../email/email.types';
 import { Prisma, UserStatus } from '@prisma/client';
+import { AuthService } from '../auth/auth.service';
 import { DisableUserDto } from './dto/admin-users.dto';
 
 /**
@@ -27,7 +31,12 @@ import { DisableUserDto } from './dto/admin-users.dto';
  */
 @Injectable()
 export class AdminUsersService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly auth: AuthService,
+    private readonly sessions: SessionsService,
+    private readonly security: SecurityService,
+  ) {}
 
   async disableUser(
     callerUserId: string,
@@ -56,15 +65,14 @@ export class AdminUsersService {
       // Idempotent — already disabled → return current state.
       return this.projectUser(target.id);
     }
-    await this.prisma.user.update({
-      where: { id: targetUserId },
-      data: { status: UserStatus.INACTIVE },
-    });
-
-    // Platform-wide activity emit. tenantId set to the target's home
-    // tenant so per-tenant audit views also pick this up. Best-effort.
-    void this.prisma.activityLog
-      .create({
+    // Platform-wide activity, in the target's home tenant so per-tenant
+    // audit views pick it up too; written with the change (AUD-01).
+    await this.prisma.$transaction([
+      this.prisma.user.update({
+        where: { id: targetUserId },
+        data: { status: UserStatus.INACTIVE },
+      }),
+      this.prisma.activityLog.create({
         data: {
           tenantId: target.tenantId,
           userId: callerUserId,
@@ -79,8 +87,10 @@ export class AdminUsersService {
             reason: dto.reason ?? null,
           } as Prisma.InputJsonValue,
         },
-      })
-      .catch(() => undefined);
+      }),
+      // A disabled account is signed out everywhere, at once (AUTH-01).
+      this.sessions.endAllFor([targetUserId], 'USER_DISABLED'),
+    ]);
 
     return this.projectUser(target.id);
   }
@@ -100,13 +110,12 @@ export class AdminUsersService {
     if (target.status === UserStatus.ACTIVE) {
       return this.projectUser(target.id);
     }
-    await this.prisma.user.update({
-      where: { id: targetUserId },
-      data: { status: UserStatus.ACTIVE },
-    });
-
-    void this.prisma.activityLog
-      .create({
+    await this.prisma.$transaction([
+      this.prisma.user.update({
+        where: { id: targetUserId },
+        data: { status: UserStatus.ACTIVE },
+      }),
+      this.prisma.activityLog.create({
         data: {
           tenantId: target.tenantId,
           userId: callerUserId,
@@ -116,9 +125,98 @@ export class AdminUsersService {
           description: `${target.firstName} ${target.lastName} was re-enabled`,
           metadata: { severity: 'INFO' } as Prisma.InputJsonValue,
         },
+      }),
+    ]);
+
+    return this.projectUser(target.id);
+  }
+
+  /**
+   * Recovery (FLOW-09): email a user the standard reset link, for example a
+   * tenant admin who can't sign in. Audited.
+   */
+  async sendPasswordReset(callerUserId: string, targetUserId: string) {
+    const target = await this.prisma.user.findUnique({
+      where: { id: targetUserId },
+      select: { id: true, firstName: true, lastName: true, tenantId: true },
+    });
+    if (!target) throw new NotFoundException('User not found');
+    // An invite if they've never signed in, else a reset (SEC-09).
+    const sent = await this.auth.sendPasswordResetFor(target.id);
+    await this.prisma.activityLog
+      .create({
+        data: {
+          tenantId: target.tenantId,
+          userId: callerUserId,
+          action: 'user.password_reset_sent',
+          entityType: 'USER',
+          entityId: target.id,
+          description: `A link to set a password was sent to ${target.firstName} ${target.lastName} (${sent.sentTo})`,
+          metadata: {
+            severity: 'INFO',
+            sentTo: sent.sentTo,
+            purpose: sent.purpose,
+          } as Prisma.InputJsonValue,
+        },
       })
       .catch(() => undefined);
+    return sent;
+  }
 
+  /**
+   * Correct a user's contact email (FLOW-09): where reset links, codes and
+   * notices go. The sign-in email doesn't change. Audited with both
+   * addresses.
+   */
+  async updateContactEmail(
+    callerUserId: string,
+    targetUserId: string,
+    contactEmail: string,
+  ) {
+    const target = await this.prisma.user.findUnique({
+      where: { id: targetUserId },
+      select: {
+        id: true,
+        firstName: true,
+        lastName: true,
+        contactEmail: true,
+        tenantId: true,
+      },
+    });
+    if (!target) throw new NotFoundException('User not found');
+    const next = contactEmail.trim().toLowerCase();
+    if (next !== target.contactEmail) {
+      await this.prisma.$transaction([
+        this.prisma.user.update({
+          where: { id: target.id },
+          data: { contactEmail: next },
+        }),
+        this.prisma.activityLog.create({
+          data: {
+            tenantId: target.tenantId,
+            userId: callerUserId,
+            action: 'user.contact_email_changed',
+            entityType: 'USER',
+            entityId: target.id,
+            description: `${target.firstName} ${target.lastName}'s contact email was changed`,
+            metadata: {
+              severity: 'WARNING',
+              from: target.contactEmail,
+              to: next,
+            } as Prisma.InputJsonValue,
+          },
+        }),
+      ]);
+      // Both addresses hear about it, so the old one can raise the alarm if
+      // the change wasn't wanted (B-5, B-15).
+      this.security.notifyOwner(
+        target.id,
+        'CONTACT_EMAIL_CHANGED',
+        'Your contact email was changed by an administrator',
+        `Codes, links and notices now go to ${maskEmail(next)}.`,
+        target.contactEmail ? { emailAlsoTo: [target.contactEmail] } : {},
+      );
+    }
     return this.projectUser(target.id);
   }
 

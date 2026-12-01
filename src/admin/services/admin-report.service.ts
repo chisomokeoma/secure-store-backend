@@ -1,5 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { PrismaService } from '../../prisma/prisma.service';
+import { IN_WAREHOUSE_STATUSES } from '../../inventory/inventory.types';
 
 @Injectable()
 export class AdminReportService {
@@ -10,7 +11,8 @@ export class AdminReportService {
       by: ['commodityId', 'warehouseId'],
       where: {
         tenantId,
-        status: { in: ['ACTIVE', 'HELD_LOAN', 'HELD_TRADE'] },
+        // Everything in the warehouse, held or not (FLOW-05).
+        status: { in: IN_WAREHOUSE_STATUSES },
       },
       _sum: {
         quantity: true,

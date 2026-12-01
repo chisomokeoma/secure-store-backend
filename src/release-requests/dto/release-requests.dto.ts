@@ -1,6 +1,8 @@
 import {
   IsArray,
+  ArrayMaxSize,
   ArrayMinSize,
+  ArrayUnique,
   IsDateString,
   IsOptional,
   IsString,
@@ -21,8 +23,8 @@ export class ReleaseRequestLineDto {
   @IsUUID() lienId!: string;
 
   @IsString()
-  @Matches(/^\d+(\.\d{1,4})?$/, {
-    message: 'quantity must be a positive decimal (up to 4 places)',
+  @Matches(/^\d+(\.\d{1,3})?$/, {
+    message: 'quantity must be a positive decimal (up to 3 places)',
   })
   quantity!: string;
 }
@@ -42,6 +44,12 @@ export class CreateReleaseRequestDto {
 
   @IsArray()
   @ArrayMinSize(1)
+  // Approval runs in one transaction; keep requests to a reviewable size.
+  @ArrayMaxSize(20)
+  // One line per lien (INT-02).
+  @ArrayUnique((line: ReleaseRequestLineDto) => line.lienId, {
+    message: 'each lien can appear only once',
+  })
   @ValidateNested({ each: true })
   @Type(() => ReleaseRequestLineDto)
   lines!: ReleaseRequestLineDto[];

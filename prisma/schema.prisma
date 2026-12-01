@@ -187,6 +187,19 @@ enum NotificationType {
   WAREHOUSE_LINK_REQUESTED
   WAREHOUSE_LINK_APPROVED
   WAREHOUSE_LINK_REJECTED
+
+  // Account changes someone should know about (FEAT-02, AUD-01): where
+  // clients pay withdrawal fees, and a client's own bank details.
+  PAYMENT_ACCOUNT_CHANGED
+  BANK_DETAILS_CHANGED
+  // Security notices (B-15): sent by email too, whatever the preferences.
+  PASSWORD_CHANGED
+  TRANSACTION_PIN_CHANGED
+  TRANSACTION_PIN_LOCKED
+  TWO_FACTOR_CHANGED
+  CONTACT_EMAIL_CHANGED
+  // A client's record was opened to another warehouse's managers (B-13).
+  CLIENT_ATTACHED
 }
 
 enum BillingFrequency {
@@ -275,6 +288,20 @@ enum UserStatus {
   INACTIVE
   SUSPENDED
   DEACTIVATED
+}
+
+/// STANDARD: a personal sign-in. DESK: a manager picked at the shared
+/// warehouse desk, which lasts one shift.
+enum SessionKind {
+  STANDARD
+  DESK
+}
+
+/// RESET: "forgot password", 30 minutes. INVITE: the link that sets the
+/// first password of an account someone else created, 72 hours (SEC-09).
+enum PasswordTokenPurpose {
+  RESET
+  INVITE
 }
 
 enum ClientType {
@@ -374,6 +401,15 @@ model Tenant {
   // suspension applies). Default EXTERNAL because that's the case the
   // GA onboards; INTERNAL is set only for our own seeded tenant.
   type      TenantType @default(EXTERNAL)
+
+  // Withdrawals (FEAT-02, DATA-01): the handling fee added to each one, and
+  // where clients pay. A warehouse can name its own account instead.
+  withdrawalHandlingFee Decimal @default(10000) @map("withdrawal_handling_fee") @db.Decimal(18, 2)
+  paymentBankName       String? @map("payment_bank_name")
+  paymentAccountNumber  String? @map("payment_account_number")
+  paymentAccountName    String? @map("payment_account_name")
+  paymentInstructions   String? @map("payment_instructions")
+
   createdAt DateTime @default(now()) @map("created_at")
   updatedAt DateTime @updatedAt @map("updated_at")
 
@@ -436,6 +472,11 @@ model User {
   profilePhotoUrl    String?    @map("profile_photo_url")
   contactEmail       String?    @map("contact_email")
   status             UserStatus @default(ACTIVE)
+  /// The last successful sign-in (B-14).
+  lastLoginAt        DateTime?  @map("last_login_at")
+  /// The privacy notice and terms this person accepted, and when (S-3).
+  termsAcceptedVersion String?   @map("terms_accepted_version")
+  termsAcceptedAt      DateTime? @map("terms_accepted_at")
   permissions        Json?
   notificationPrefs  Json?      @map("notification_prefs")
 
@@ -447,6 +488,12 @@ model User {
   //    fresh OTP delivered to their registered channel.
   transactionPinHash       String?   @map("transaction_pin_hash")
   transactionPinUpdatedAt  DateTime? @map("transaction_pin_updated_at")
+  // Wrong PINs since the last right one, and when the PIN unlocks after
+  // too many (AZ-05). The desk sign-in and every PIN check count them.
+  pinFailedAttempts       Int       @default(0) @map("pin_failed_attempts")
+  pinLockedUntil          DateTime? @map("pin_locked_until")
+  // Locks in a row without a right PIN in between: each lasts longer (B-9).
+  pinLockCount            Int       @default(0) @map("pin_lock_count")
   twoFactorEnabled         Boolean   @default(false) @map("two_factor_enabled")
   twoFactorEnabledAt       DateTime? @map("two_factor_enabled_at")
 
@@ -457,9 +504,15 @@ model User {
   tradesAsBuyer       Trade[]                      @relation("TradeBuyer")
   refreshTokens       RefreshToken[]
   passwordResetTokens PasswordResetToken[]
+  sessions            UserSession[]
   managerAssignments  WarehouseManagerAssignment[] @relation("ManagerAssignments")
   approvedReceipts    Receipt[]                    @relation("ReceiptApprover")
   approvedWithdrawals Withdrawal[]                 @relation("WithdrawalApprover")
+  withdrawalsFiled            Withdrawal[]                 @relation("WithdrawalCreator")
+  withdrawalPaymentsConfirmed Withdrawal[]                 @relation("WithdrawalPaymentConfirmer")
+  withdrawalsRejected         Withdrawal[]                 @relation("WithdrawalRejecter")
+  withdrawalsDispatched       Withdrawal[]                 @relation("WithdrawalDispatcher")
+  tradesFiled                 Trade[]                      @relation("TradeCreator")
   activityLogs        ActivityLog[]
   inventoryEvents     InventoryEvent[]
   clientProfile       ClientProfile?               @relation("ClientUser")
@@ -538,7 +591,7 @@ model Warehouse {
   tenant   Tenant @relation(fields: [tenantId], references: [id])
 
   // Extended fields from spec §1.0
-  code       String?         @unique @map("code")
+  code       String?         @map("code")
   type       String?
   state      String?
   address    String?
@@ -555,6 +608,13 @@ model Warehouse {
   passwordSetAt      DateTime? @map("password_set_at")
   mustChangePassword Boolean   @default(true) @map("must_change_password")
 
+  // Where clients pay for withdrawals from this warehouse, when it isn't
+  // the tenant's account (FEAT-02). All three names, or none.
+  paymentBankName      String? @map("payment_bank_name")
+  paymentAccountNumber String? @map("payment_account_number")
+  paymentAccountName   String? @map("payment_account_name")
+  paymentInstructions  String? @map("payment_instructions")
+
   receipts             Receipt[]
   warehouseCommodities WarehouseCommodity[]
   managerAssignments   WarehouseManagerAssignment[]
@@ -567,13 +627,15 @@ model Warehouse {
   createdAt DateTime @default(now()) @map("created_at")
   updatedAt DateTime @updatedAt @map("updated_at")
 
+  // Codes are chosen per organisation (FLOW-01).
+  @@unique([tenantId, code])
   @@index([tenantId])
   @@map("warehouses")
 }
 
 model Commodity {
   id            String          @id @default(uuid())
-  name          String          @unique
+  name          String
   description   String?
   unitOfMeasure MeasurementUnit @map("unit_of_measure")
 
@@ -583,7 +645,7 @@ model Commodity {
   // Extended fields from spec §1.0
   gradingLogic        GradingLogic @default(PERCENTAGE) @map("grading_logic")
   numberOfGrades      Int          @default(3) @map("number_of_grades")
-  code                String?      @unique
+  code                      String?
   standardBagWeightKg Float?       @map("standard_bag_weight_kg")
   // Density in kilograms per litre — used to convert LITRE-denominated
   // stock into KG for warehouse-utilisation math. Nullable: a LITRE
@@ -601,6 +663,9 @@ model Commodity {
   createdAt DateTime @default(now()) @map("created_at")
   updatedAt DateTime @updatedAt @map("updated_at")
 
+  // Each organisation names its own commodities (FLOW-01).
+  @@unique([tenantId, name])
+  @@unique([tenantId, code])
   @@index([tenantId])
   @@map("commodities")
 }
@@ -757,6 +822,8 @@ model Receipt {
   @@index([tenantId, status])
   @@index([clientId, status, commodityId])
   @@index([status, isParent])
+  // The busiest lists: one tenant's rows, newest first (B-21, R-40).
+  @@index([tenantId, createdAt(sort: Desc)])
   @@map("receipts")
 }
 
@@ -807,7 +874,7 @@ model ClientProfile {
   tenantId String @map("tenant_id")
   tenant   Tenant @relation(fields: [tenantId], references: [id])
 
-  clientCode String     @unique @map("client_code")
+  clientCode String     @map("client_code")
   type       ClientType @default(FARMER)
 
   // INDIVIDUAL is the legacy / default path. ORGANIZATION enables the
@@ -885,12 +952,17 @@ model ClientProfile {
   createdAt DateTime @default(now()) @map("created_at")
   updatedAt DateTime @updatedAt @map("updated_at")
 
+  // Client codes are numbered per organisation (FLOW-01).
+  @@unique([tenantId, clientCode])
   @@index([tenantId])
   @@index([registeredByManagerId])
   // Lookup indexes for the "attach existing client" flow. Composite with
   // tenantId to keep the multi-tenant scan bounded.
   @@index([tenantId, nin])
   @@index([tenantId, bvn])
+  // The identity lookup's other two keys (B-21).
+  @@index([tenantId, nationalId])
+  @@index([tenantId, idNumber])
   @@map("client_profiles")
 }
 
@@ -1034,14 +1106,41 @@ model Withdrawal {
   clientId String @map("client_id")
   client   User   @relation(fields: [clientId], references: [id])
 
-  quantity    Float
+  // Quantities to 3 places and money to 2, like receipts (DATA-01).
+  quantity    Decimal          @db.Decimal(18, 3)
   reason      String?
   plannedDate DateTime         @map("planned_date")
   status      WithdrawalStatus @default(PENDING_PAYMENT)
 
-  storageFee  Float @map("storage_fee")
-  handlingFee Float @map("handling_fee")
-  totalFee    Float @map("total_fee")
+  storageFee  Decimal @map("storage_fee") @db.Decimal(18, 2)
+  handlingFee Decimal @map("handling_fee") @db.Decimal(18, 2)
+  totalFee    Decimal @map("total_fee") @db.Decimal(18, 2)
+
+  // The fee terms the fee was worked out with (FEE-02/03): the policy's id,
+  // type, rate, grace and late penalty, taken when the fee is quoted. The
+  // late fee at dispatch uses them, so it follows what the client was told.
+  feeTerms Json? @map("fee_terms")
+
+  // Payment (FEE-03, decision D-5): what was paid, when, and who confirmed
+  // it. The fee is locked through `feeLockedThrough`, the planned date at
+  // payment; collecting after that day adds `lateFee` at dispatch.
+  paidAmount           Decimal?  @map("paid_amount") @db.Decimal(18, 2)
+  paidAt               DateTime? @map("paid_at")
+  paymentConfirmedById String?   @map("payment_confirmed_by_id")
+  paymentConfirmedBy   User?     @relation("WithdrawalPaymentConfirmer", fields: [paymentConfirmedById], references: [id])
+  feeLockedThrough     DateTime? @map("fee_locked_through")
+  lateFee              Decimal?  @map("late_fee") @db.Decimal(18, 2)
+
+  // Who filed, rejected and dispatched it (AUD-01). A withdrawal filed by a
+  // manager for the client names the manager; the expiry job rejects with
+  // no one.
+  createdById    String?   @map("created_by_id")
+  createdBy      User?     @relation("WithdrawalCreator", fields: [createdById], references: [id])
+  rejectedById   String?   @map("rejected_by_id")
+  rejectedBy     User?     @relation("WithdrawalRejecter", fields: [rejectedById], references: [id])
+  dispatchedById String?   @map("dispatched_by_id")
+  dispatchedBy   User?     @relation("WithdrawalDispatcher", fields: [dispatchedById], references: [id])
+  dispatchedAt   DateTime? @map("dispatched_at")
 
   // Extended fields from spec §1.0
   approvedById    String?   @map("approved_by_id")
@@ -1058,6 +1157,8 @@ model Withdrawal {
   @@index([receiptId])
   @@index([status])
   @@index([tenantId])
+  // The busiest lists: one tenant's rows, newest first (B-21, R-40).
+  @@index([tenantId, createdAt(sort: Desc)])
   @@map("withdrawals")
 }
 
@@ -1077,11 +1178,11 @@ model Loan {
   financierId String    @map("financier_id")
   financier   Financier @relation(fields: [financierId], references: [id])
 
-  amount         Float
-  interestRate   Float      @map("interest_rate")
+  amount         Decimal    @db.Decimal(18, 2)
+  interestRate   Decimal    @map("interest_rate") @db.Decimal(9, 4)
   tenureMonths   Int        @map("tenure_months")
-  totalInterest  Float      @map("total_interest")
-  monthlyPayment Float      @map("monthly_payment")
+  totalInterest  Decimal    @map("total_interest") @db.Decimal(18, 2)
+  monthlyPayment Decimal    @map("monthly_payment") @db.Decimal(18, 2)
   status         LoanStatus @default(PENDING)
   notes          String?
   currency       String     @default("NGN")
@@ -1116,13 +1217,20 @@ model Trade {
   buyerId String? @map("buyer_id")
   buyer   User?   @relation("TradeBuyer", fields: [buyerId], references: [id])
 
-  quantity     Float
-  pricePerUnit Float       @map("price_per_unit")
-  totalPrice   Float       @map("total_price")
+  quantity     Decimal     @db.Decimal(18, 3)
+  pricePerUnit Decimal     @map("price_per_unit") @db.Decimal(18, 2)
+  totalPrice   Decimal     @map("total_price") @db.Decimal(18, 2)
   status       TradeStatus @default(LISTED)
   currency     String      @default("NGN")
 
+  // Who listed it: the seller, or the manager acting for them (AUD-01).
+  createdById String? @map("created_by_id")
+  createdBy   User?   @relation("TradeCreator", fields: [createdById], references: [id])
+
   settledAt DateTime? @map("settled_at")
+  /// A listing lapses after TRADE_LISTING_TTL_DAYS (FLOW-06): the expiry job
+  /// cancels it and releases the goods. Null on listings made before.
+  expiresAt DateTime? @map("expires_at")
 
   createdAt DateTime @default(now()) @map("created_at")
   updatedAt DateTime @updatedAt @map("updated_at")
@@ -1131,7 +1239,10 @@ model Trade {
   @@index([buyerId])
   @@index([receiptId])
   @@index([status])
+  @@index([status, expiresAt])
   @@index([tenantId])
+  // The busiest lists: one tenant's rows, newest first (B-21, R-40).
+  @@index([tenantId, createdAt(sort: Desc)])
   @@map("trades")
 }
 
@@ -1160,6 +1271,10 @@ model TransactionOtp {
   user      User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
   codeHash  String                @map("code_hash")
   purpose   TransactionOtpPurpose
+  /// What the code may approve, when it was requested for one thing: the
+  /// receipt of a withdrawal or trade, the pledge being accepted, the
+  /// release request being approved. Null for account actions.
+  resourceId String?               @map("resource_id")
   expiresAt DateTime              @map("expires_at")
   usedAt    DateTime?             @map("used_at")
   attempts  Int                   @default(0)
@@ -1174,16 +1289,42 @@ model TransactionOtp {
 // never stored. Tokens are one-time use (`usedAt` flips on consumption)
 // and short-lived (30 min) so the threat window stays small.
 model PasswordResetToken {
-  id        String    @id @default(uuid())
-  userId    String    @map("user_id")
-  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
-  tokenHash String    @unique @map("token_hash")
-  expiresAt DateTime  @map("expires_at")
+  id        String               @id @default(uuid())
+  userId    String               @map("user_id")
+  user      User                 @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash String               @unique @map("token_hash")
+  purpose   PasswordTokenPurpose @default(RESET)
+  expiresAt DateTime             @map("expires_at")
   usedAt    DateTime? @map("used_at")
   createdAt DateTime  @default(now()) @map("created_at")
 
   @@index([userId])
   @@map("password_reset_tokens")
+}
+
+// One row per signed-in session (AUTH-01). The access token carries the
+// session id (`sid`); a token whose session was signed out, revoked (a new
+// password, a disabled account), has passed its end, or sat idle too long
+// is refused. Idle time is measured from the last request.
+model UserSession {
+  id                 String      @id @default(uuid())
+  userId             String      @map("user_id")
+  user               User        @relation(fields: [userId], references: [id], onDelete: Cascade)
+  kind               SessionKind @default(STANDARD)
+  /// The desk's warehouse, for a DESK session.
+  warehouseId        String?     @map("warehouse_id")
+  createdAt          DateTime    @default(now()) @map("created_at")
+  lastSeenAt         DateTime    @default(now()) @map("last_seen_at")
+  expiresAt          DateTime    @map("expires_at")
+  idleTimeoutSeconds Int         @map("idle_timeout_seconds")
+  revokedAt          DateTime?   @map("revoked_at")
+  revokedReason      String?     @map("revoked_reason")
+  ipAddress          String?     @map("ip_address")
+  userAgent          String?     @map("user_agent")
+
+  @@index([userId, revokedAt])
+  @@index([warehouseId, kind])
+  @@map("user_sessions")
 }
 
 model ActivityLog {
@@ -1193,7 +1334,7 @@ model ActivityLog {
   // it references a cross-tenant entity) can be logged. Tenant-scoped
   // events still set this to enable per-tenant audit views.
   tenantId String?  @map("tenant_id")
-  tenant   Tenant?  @relation(fields: [tenantId], references: [id])
+  tenant   Tenant?  @relation(fields: [tenantId], references: [id], onDelete: Restrict)
   userId   String? @map("user_id")
   user     User?   @relation(fields: [userId], references: [id])
 
@@ -1208,6 +1349,8 @@ model ActivityLog {
   @@index([tenantId])
   @@index([userId])
   @@index([entityId])
+  // The busiest lists: one tenant's rows, newest first (B-21, R-40).
+  @@index([tenantId, createdAt(sort: Desc)])
   @@map("activity_logs")
 }
 
@@ -1515,7 +1658,7 @@ model Pledge {
   // Volume + unit snapshot at pledge time. Unit is snapshotted so a later
   // commodity unit change (e.g. rename MT → METRIC_TON) doesn't retro-
   // active the pledge's display.
-  quantity Decimal @db.Decimal(20, 4)
+  quantity Decimal @db.Decimal(18, 3)
   unit     String
 
   // Reference-only display value; NOT used for any lending / eligibility
@@ -1547,6 +1690,8 @@ model Pledge {
   @@index([tenantId])
   @@index([clientId, status])
   @@index([financierOrgId, status])
+  // A bank's queue, as listed: by status, then newest (B-21).
+  @@index([financierOrgId, status, createdAt(sort: Desc)])
   @@index([status, expiresAt])
   @@map("pledges")
 }
@@ -1580,8 +1725,8 @@ model Lien {
   // `quantity` — the original locked amount (never mutates; audit-safe).
   // `remainingQuantity` — the still-liened amount; decrements on each
   // approved release. When 0, status transitions to RELEASED.
-  quantity          Decimal @db.Decimal(20, 4)
-  remainingQuantity Decimal @db.Decimal(20, 4) @map("remaining_quantity")
+  quantity          Decimal @db.Decimal(18, 3)
+  remainingQuantity Decimal @map("remaining_quantity") @db.Decimal(18, 3)
 
   status     LienStatus @default(ACTIVE)
   placedAt   DateTime   @default(now()) @map("placed_at")
@@ -1635,6 +1780,8 @@ model ReleaseRequest {
   @@index([tenantId])
   @@index([clientId, status])
   @@index([financierOrgId, status])
+  // A bank's queue, as listed: by status, then newest (B-21).
+  @@index([financierOrgId, status, createdAt(sort: Desc)])
   @@map("release_requests")
 }
 
@@ -1653,7 +1800,7 @@ model ReleaseRequestLine {
   receiptId String  @map("receipt_id")
   receipt   Receipt @relation(fields: [receiptId], references: [id])
 
-  quantity  Decimal @db.Decimal(20, 4)
+  quantity Decimal @db.Decimal(18, 3)
 
   createdAt DateTime @default(now()) @map("created_at")
 

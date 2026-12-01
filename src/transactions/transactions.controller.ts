@@ -13,16 +13,17 @@ import { JwtAuthGuard } from '../auth/jwt.guard';
 import { RolesGuard } from '../auth/roles.guard';
 import { Roles } from '../auth/roles.decorator';
 import { CurrentUser } from '../common/decorators/user.decorator';
+import { csvFile } from '../common/csv';
 
 /**
  * Legacy /transactions surface. The canonical sources are now
  * `/admin/transactions` (tenant-admin) and `/manager/transactions` (WM).
- * Kept for backward-compat and gated to TENANT_ADMIN/GLOBAL_ADMIN; properly
+ * Kept for backward-compat and gated to TENANT_ADMIN; properly
  * tenant-scoped (the original was an unscoped data leak).
  */
 @ApiTags('Transactions & Reports (legacy)')
 @ApiBearerAuth()
-@Roles('TENANT_ADMIN', 'GLOBAL_ADMIN')
+@Roles('TENANT_ADMIN')
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('transactions')
 export class TransactionsController {
@@ -63,12 +64,25 @@ export class TransactionsController {
   @Get('export')
   @ApiOperation({ summary: 'Export transaction list (csv or json)' })
   @ApiQuery({ name: 'format', required: false, description: 'csv | json' })
-  @ApiResponse({ status: 200, description: 'CSV string or JSON list' })
-  exportTransactions(
+  @ApiResponse({
+    status: 200,
+    description: 'A text/csv file for format=csv, else the JSON list',
+  })
+  async exportTransactions(
     @CurrentUser('tenantId') tenantId: string,
     @Query('format') format?: string,
   ) {
-    return this.transactionsService.exportTransactions(tenantId, format);
+    const out = await this.transactionsService.exportTransactions(
+      tenantId,
+      format,
+    );
+    // A real file, not a CSV string inside the JSON envelope (FLOW-10).
+    return typeof out === 'string'
+      ? csvFile(
+          `transactions-${new Date().toISOString().slice(0, 10)}.csv`,
+          out,
+        )
+      : out;
   }
 
   @Get(':id')

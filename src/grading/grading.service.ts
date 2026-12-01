@@ -2,10 +2,17 @@ import {
   Injectable,
   NotFoundException,
   BadRequestException,
+  ConflictException,
 } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
-import { GradingLogic, MeasurementUnit } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 import { scoreSample } from './grading.scorer';
+import {
+  CreateCommodityDto,
+  CreateGradingParameterDto,
+  UpdateCommodityDto,
+  UpdateGradingParameterDto,
+} from './dto/grading.dto';
 
 @Injectable()
 export class GradingService {
@@ -24,41 +31,73 @@ export class GradingService {
     });
   }
 
-  async createCommodity(
-    tenantId: string,
-    dto: {
-      name: string;
-      code?: string;
-      unitOfMeasure: MeasurementUnit;
-      gradingLogic?: GradingLogic;
-      numberOfGrades?: number;
-      standardBagWeightKg?: number;
-      description?: string;
-    },
-  ) {
+  async createCommodity(tenantId: string, dto: CreateCommodityDto) {
+    // Field by field: a request body is never spread into Prisma `data`.
     return this.prisma.commodity.create({
-      data: { ...dto, tenantId },
+      data: {
+        tenantId,
+        name: dto.name.trim(),
+        code: dto.code?.trim(),
+        unitOfMeasure: dto.unitOfMeasure,
+        gradingLogic: dto.gradingLogic,
+        numberOfGrades: dto.numberOfGrades,
+        standardBagWeightKg: dto.standardBagWeightKg,
+        standardDensityKgPerLitre: dto.standardDensityKgPerLitre,
+        description: dto.description,
+      },
     });
   }
 
-  async updateCommodity(
-    tenantId: string,
-    id: string,
-    dto: Partial<{
-      name: string;
-      code: string;
-      unitOfMeasure: MeasurementUnit;
-      gradingLogic: GradingLogic;
-      numberOfGrades: number;
-      standardBagWeightKg: number;
-      description: string;
-    }>,
-  ) {
+  async updateCommodity(tenantId: string, id: string, dto: UpdateCommodityDto) {
     const commodity = await this.prisma.commodity.findFirst({
       where: { id, tenantId },
+      include: {
+        _count: { select: { receipts: true, gradingParameters: true } },
+      },
     });
     if (!commodity) throw new NotFoundException('Commodity not found');
-    return this.prisma.commodity.update({ where: { id }, data: dto });
+
+    // Quantities on existing receipts are denominated in the current unit;
+    // changing it would silently re-denominate stock.
+    if (
+      dto.unitOfMeasure !== undefined &&
+      dto.unitOfMeasure !== commodity.unitOfMeasure &&
+      commodity._count.receipts > 0
+    ) {
+      throw new ConflictException({
+        code: 'COMMODITY_UNIT_LOCKED',
+        message:
+          'This commodity already has receipts, so its unit of measure cannot change.',
+      });
+    }
+    // Parameter thresholds are keyed "Grade 1".."Grade N"; a different N
+    // would leave them inconsistent.
+    if (
+      dto.numberOfGrades !== undefined &&
+      dto.numberOfGrades !== commodity.numberOfGrades &&
+      commodity._count.gradingParameters > 0
+    ) {
+      throw new ConflictException({
+        code: 'COMMODITY_GRADES_LOCKED',
+        message:
+          "Delete this commodity's grading parameters before changing its number of grades.",
+      });
+    }
+
+    const data: Prisma.CommodityUpdateInput = {};
+    if (dto.name !== undefined) data.name = dto.name.trim();
+    if (dto.code !== undefined) data.code = dto.code.trim();
+    if (dto.unitOfMeasure !== undefined) data.unitOfMeasure = dto.unitOfMeasure;
+    if (dto.gradingLogic !== undefined) data.gradingLogic = dto.gradingLogic;
+    if (dto.numberOfGrades !== undefined)
+      data.numberOfGrades = dto.numberOfGrades;
+    if (dto.standardBagWeightKg !== undefined)
+      data.standardBagWeightKg = dto.standardBagWeightKg;
+    if (dto.standardDensityKgPerLitre !== undefined)
+      data.standardDensityKgPerLitre = dto.standardDensityKgPerLitre;
+    if (dto.description !== undefined) data.description = dto.description;
+
+    return this.prisma.commodity.update({ where: { id }, data });
   }
 
   // ─── GRADING PARAMETERS ────────────────────────────────────────────────────
@@ -75,27 +114,16 @@ export class GradingService {
     });
   }
 
-  async addParameter(
-    tenantId: string,
-    commodityId: string,
-    dto: {
-      name: string;
-      unit: string;
-      isDefective: boolean;
-      thresholds: Record<string, number>;
-    },
+  /** Thresholds must be keyed exactly "Grade 1" .. "Grade N". */
+  private assertThresholdKeys(
+    numberOfGrades: number,
+    thresholds: Record<string, number>,
   ) {
-    const commodity = await this.prisma.commodity.findFirst({
-      where: { id: commodityId, tenantId },
-    });
-    if (!commodity) throw new NotFoundException('Commodity not found');
-
-    // Validate threshold keys match numberOfGrades
     const expectedGrades = Array.from(
-      { length: commodity.numberOfGrades },
+      { length: numberOfGrades },
       (_, i) => `Grade ${i + 1}`,
     );
-    const providedKeys = Object.keys(dto.thresholds);
+    const providedKeys = Object.keys(thresholds);
     const missing = expectedGrades.filter((g) => !providedKeys.includes(g));
     const extra = providedKeys.filter((k) => !expectedGrades.includes(k));
     if (missing.length > 0)
@@ -106,13 +134,27 @@ export class GradingService {
       throw new BadRequestException(
         `Extra threshold keys: ${extra.join(', ')}`,
       );
+  }
+
+  async addParameter(
+    tenantId: string,
+    commodityId: string,
+    dto: CreateGradingParameterDto,
+  ) {
+    const commodity = await this.prisma.commodity.findFirst({
+      where: { id: commodityId, tenantId },
+    });
+    if (!commodity) throw new NotFoundException('Commodity not found');
+    this.assertThresholdKeys(commodity.numberOfGrades, dto.thresholds);
 
     return this.prisma.gradingParameter.create({
       data: {
-        ...dto,
-        commodityId,
         tenantId,
-        thresholds: dto.thresholds as any,
+        commodityId,
+        name: dto.name.trim(),
+        unit: dto.unit.trim(),
+        isDefective: dto.isDefective,
+        thresholds: dto.thresholds,
       },
     });
   }
@@ -120,20 +162,26 @@ export class GradingService {
   async updateParameter(
     tenantId: string,
     parameterId: string,
-    dto: Partial<{
-      name: string;
-      unit: string;
-      isDefective: boolean;
-      thresholds: Record<string, number>;
-    }>,
+    dto: UpdateGradingParameterDto,
   ) {
     const param = await this.prisma.gradingParameter.findFirst({
       where: { id: parameterId, tenantId },
+      include: { commodity: { select: { numberOfGrades: true } } },
     });
     if (!param) throw new NotFoundException('Grading parameter not found');
+    if (dto.thresholds !== undefined) {
+      this.assertThresholdKeys(param.commodity.numberOfGrades, dto.thresholds);
+    }
+
+    const data: Prisma.GradingParameterUpdateInput = {};
+    if (dto.name !== undefined) data.name = dto.name.trim();
+    if (dto.unit !== undefined) data.unit = dto.unit.trim();
+    if (dto.isDefective !== undefined) data.isDefective = dto.isDefective;
+    if (dto.thresholds !== undefined) data.thresholds = dto.thresholds;
+
     return this.prisma.gradingParameter.update({
       where: { id: parameterId },
-      data: { ...dto, thresholds: dto.thresholds as any },
+      data,
     });
   }
 
@@ -157,6 +205,16 @@ export class GradingService {
     });
     if (!commodity) throw new NotFoundException('Commodity not found');
 
+    if (warehouseIds?.length) {
+      const count = await this.prisma.warehouse.count({
+        where: { id: { in: warehouseIds }, tenantId },
+      });
+      if (count !== warehouseIds.length) {
+        throw new BadRequestException(
+          'One or more warehouse IDs are invalid or do not belong to this organisation.',
+        );
+      }
+    }
     const targetIds = warehouseIds?.length
       ? warehouseIds
       : (

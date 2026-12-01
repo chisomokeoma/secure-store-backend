@@ -5,9 +5,12 @@ import {
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
+import { StorageService } from '../storage/storage.service';
 import { InventoryLedgerService } from '../inventory/inventory-ledger.service';
+import { withSerializableTx } from '../inventory/inventory.tx';
 import { NotificationsService } from '../notifications/notifications.service';
 import { ForceReleaseDto } from './dto/force-release.dto';
+import { ListAdminLiensDto } from './dto/list-liens.dto';
 
 /**
  * Global-Admin force-release. Terminal, immutable, court-order-only. This
@@ -28,6 +31,11 @@ import { ForceReleaseDto } from './dto/force-release.dto';
  *
  * Notifications go to BOTH parties (financier org users AND the client),
  * per spec §6.
+ *
+ * Global admins work across tenants (SCOPE-01): a lien is found by id in
+ * any tenant, and the ledger, audit rows and notifications use the lien's
+ * own tenant. Only the court order is checked against the admin's tenant,
+ * which is where the admin uploaded it.
  */
 @Injectable()
 export class AdminLiensService {
@@ -35,16 +43,17 @@ export class AdminLiensService {
     private readonly prisma: PrismaService,
     private readonly ledger: InventoryLedgerService,
     private readonly notifications: NotificationsService,
+    private readonly storage: StorageService,
   ) {}
 
   async forceReleaseLien(
-    tenantId: string,
+    adminTenantId: string,
     adminUserId: string,
     lienId: string,
     dto: ForceReleaseDto,
   ) {
-    const lien = await this.prisma.lien.findFirst({
-      where: { id: lienId, tenantId },
+    const lien = await this.prisma.lien.findUnique({
+      where: { id: lienId },
       include: {
         financierOrg: { select: { id: true, name: true } },
         client: {
@@ -55,6 +64,14 @@ export class AdminLiensService {
       },
     });
     if (!lien) throw new NotFoundException('Lien not found');
+    const tenantId = lien.tenantId;
+    // The court order is the legal basis for this override and the audit
+    // row points at it, so it must be a COURT_ORDER file the caller's
+    // organisation uploaded — not an arbitrary string.
+    await this.storage.assertOwnedUpload(dto.courtOrderDocUrl, {
+      kinds: ['COURT_ORDER'],
+      tenantId: adminTenantId,
+    });
     if (lien.forceRelease) {
       // Idempotent: already force-released → return the existing state
       // instead of erroring. FE can safely re-post if the button gets
@@ -69,18 +86,42 @@ export class AdminLiensService {
       });
     }
 
-    // Release whatever's still held. Uses the same ledger.release primitive
-    // as the normal path — the difference is only the audit trail.
-    await this.ledger.release({
-      tenantId,
-      heldReceiptId: lien.receiptId,
-      reason: `Force-released by admin: ${dto.reason}`,
-      actorUserId: adminUserId,
-      idempotencyKey: `lien:force-release:${lien.id}`,
-    });
-
-    // Persist force-release row + flip lien status in one transaction.
-    await this.prisma.$transaction(async (tx) => {
+    // One transaction: claim the lien (only if still live), release whatever
+    // its leaf still holds, and write the audit row. A concurrent approval
+    // or a double submit waits, then finds the lien already closed.
+    const released = await withSerializableTx(this.prisma, async (tx) => {
+      const moved = await tx.lien.updateMany({
+        where: {
+          id: lien.id,
+          tenantId,
+          status: { in: ['ACTIVE', 'PARTIALLY_RELEASED'] },
+        },
+        data: {
+          status: 'FORCE_RELEASED',
+          remainingQuantity: new Prisma.Decimal(0),
+          releasedAt: new Date(),
+        },
+      });
+      if (moved.count === 0) return false;
+      // Re-read inside the transaction: a partial release may have moved
+      // the lien onto a smaller leaf since the first read.
+      const current = await tx.lien.findUniqueOrThrow({
+        where: { id: lien.id },
+      });
+      // Uses the same ledger.release primitive as the normal path — the
+      // difference is only the audit trail.
+      await this.ledger.release(
+        {
+          tenantId,
+          heldReceiptId: current.receiptId,
+          expectedStatus: 'HELD_LIEN',
+          expectedTxnId: current.pledgeId,
+          reason: `Force-released by admin: ${dto.reason}`,
+          actorUserId: adminUserId,
+          idempotencyKey: `lien:force-release:${lien.id}`,
+        },
+        { tx },
+      );
       await tx.forceRelease.create({
         data: {
           tenantId,
@@ -90,22 +131,10 @@ export class AdminLiensService {
           courtOrderDocUrl: dto.courtOrderDocUrl,
         },
       });
-      await tx.lien.update({
-        where: { id: lien.id },
-        data: {
-          status: 'FORCE_RELEASED',
-          remainingQuantity: new Prisma.Decimal(0),
-          releasedAt: new Date(),
-        },
-      });
-    });
-
-    // Platform-wide activity emit — force-release is a CRITICAL event
-    // (court-order-backed override of a bank's collateral). The reason
-    // and court-order URL survive on the ForceRelease row for the audit
-    // detail view; the ActivityLog carries the human-readable summary.
-    void this.prisma.activityLog
-      .create({
+      // Platform-wide activity, CRITICAL: a court-order override of a
+      // bank's collateral. Written with the change (AUD-01); the reason and
+      // court order also stay on the ForceRelease row.
+      await tx.activityLog.create({
         data: {
           tenantId,
           userId: adminUserId,
@@ -117,21 +146,112 @@ export class AdminLiensService {
             severity: 'CRITICAL',
             reason: dto.reason,
             courtOrderDocUrl: dto.courtOrderDocUrl,
-          } as Prisma.InputJsonValue,
+          },
         },
-      })
-      .catch(() => undefined);
+      });
+      return true;
+    });
+    if (!released) {
+      // Someone else closed the lien first: a double submit gets the
+      // existing result, anything else a clear conflict.
+      const existing = await this.prisma.forceRelease.findUnique({
+        where: { lienId: lien.id },
+      });
+      if (existing) return this.projectForceReleased(lien.id);
+      throw new BadRequestException({
+        code: 'LIEN_ALREADY_RELEASED',
+        message:
+          'This lien has already been fully released through the normal flow; no force-release needed.',
+      });
+    }
 
     // Notify both parties.
-    void this.notifyBoth(tenantId, lien, dto);
+    void this.notifyBoth(tenantId, lien, dto).catch(() => undefined);
 
     return this.projectForceReleased(lien.id);
   }
 
-  // ─── Read-side (for admin's Liens table if we build one later) ─────────
+  // ─── Read side: every tenant (SCOPE-03) ────────────────────────────────
 
-  async getForceReleaseDetail(tenantId: string, lienId: string) {
-    return this.projectForceReleased(lienId, tenantId);
+  /** GET /admin/liens: search and filter liens across tenants. */
+  async listLiens(q: ListAdminLiensDto) {
+    const page = q.page ?? 1;
+    const limit = q.limit ?? 20;
+    const text = (value: string) => ({
+      contains: value,
+      mode: 'insensitive' as const,
+    });
+    const words = (q.search ?? '').trim().split(/\s+/).filter(Boolean);
+    const where: Prisma.LienWhereInput = {
+      ...(q.status ? { status: q.status } : {}),
+      ...(q.financierOrgId ? { financierOrgId: q.financierOrgId } : {}),
+      ...(q.tenantId ? { tenantId: q.tenantId } : {}),
+      AND: words.slice(0, 5).map((w) => ({
+        OR: [
+          { id: w },
+          { receipt: { receiptNumber: text(w) } },
+          { pledge: { receipt: { receiptNumber: text(w) } } },
+          { client: { firstName: text(w) } },
+          { client: { lastName: text(w) } },
+          { financierOrg: { name: text(w) } },
+        ],
+      })),
+    };
+    const [rows, total] = await Promise.all([
+      this.prisma.lien.findMany({
+        where,
+        orderBy: { createdAt: 'desc' },
+        skip: (page - 1) * limit,
+        take: limit,
+        include: {
+          tenant: { select: { id: true, name: true } },
+          financierOrg: { select: { id: true, name: true } },
+          client: { select: { id: true, firstName: true, lastName: true } },
+          receipt: {
+            select: {
+              receiptNumber: true,
+              warehouse: { select: { id: true, name: true } },
+              commodity: { select: { name: true, unitOfMeasure: true } },
+            },
+          },
+        },
+      }),
+      this.prisma.lien.count({ where }),
+    ]);
+    return {
+      items: rows.map((l) => ({
+        id: l.id,
+        status: l.status,
+        quantity: l.quantity.toString(),
+        remainingQuantity: l.remainingQuantity.toString(),
+        unit: l.receipt.commodity.unitOfMeasure,
+        receiptNumber: l.receipt.receiptNumber,
+        commodity: l.receipt.commodity.name,
+        warehouse: l.receipt.warehouse,
+        client: {
+          id: l.client.id,
+          name: `${l.client.firstName} ${l.client.lastName}`,
+        },
+        financierOrg: l.financierOrg,
+        tenant: l.tenant,
+        placedAt: l.placedAt,
+        releasedAt: l.releasedAt,
+        createdAt: l.createdAt,
+      })),
+      total,
+      page,
+      limit,
+      totalPages: Math.ceil(total / limit),
+    };
+  }
+
+  /** GET /admin/liens/:id: one lien in any tenant, with its force-release. */
+  getLien(lienId: string) {
+    return this.projectForceReleased(lienId);
+  }
+
+  async getForceReleaseDetail(lienId: string) {
+    return this.projectForceReleased(lienId);
   }
 
   // ─── Helpers ───────────────────────────────────────────────────────────
@@ -180,13 +300,11 @@ export class AdminLiensService {
     await Promise.all([...financierNotifications, clientNotification]);
   }
 
-  private async projectForceReleased(lienId: string, tenantId?: string) {
-    const lien = await this.prisma.lien.findFirst({
-      where: {
-        id: lienId,
-        ...(tenantId ? { tenantId } : {}),
-      },
+  private async projectForceReleased(lienId: string) {
+    const lien = await this.prisma.lien.findUnique({
+      where: { id: lienId },
       include: {
+        tenant: { select: { id: true, name: true } },
         forceRelease: {
           include: {
             admin: {
@@ -207,6 +325,7 @@ export class AdminLiensService {
           select: {
             id: true,
             receiptNumber: true,
+            warehouse: { select: { id: true, name: true } },
             commodity: { select: { name: true, unitOfMeasure: true } },
           },
         },
@@ -215,6 +334,7 @@ export class AdminLiensService {
     if (!lien) throw new NotFoundException('Lien not found');
     return {
       id: lien.id,
+      tenant: lien.tenant,
       status: lien.status,
       quantity: lien.quantity.toString(),
       remainingQuantity: lien.remainingQuantity.toString(),
@@ -235,6 +355,7 @@ export class AdminLiensService {
         commodity: lien.receipt.commodity.name,
         unit: lien.receipt.commodity.unitOfMeasure,
       },
+      warehouse: lien.receipt.warehouse,
       forceRelease: lien.forceRelease
         ? {
             id: lien.forceRelease.id,

@@ -10,7 +10,12 @@ import {
   UseGuards,
   HttpCode,
   HttpStatus,
+  Header,
+  Headers,
 } from '@nestjs/common';
+import { Idempotent } from '../common/idempotency/idempotent.decorator';
+import { Throttle } from '@nestjs/throttler';
+import { CODE_REQUEST, IDENTITY_LOOKUP } from '../common/throttling/limits';
 import {
   ApiTags,
   ApiOperation,
@@ -18,7 +23,6 @@ import {
   ApiQuery,
   ApiBody,
 } from '@nestjs/swagger';
-import { TransactionOtpPurpose } from '@prisma/client';
 import { WarehouseManagerService } from './warehouse-manager.service';
 import {
   CreateClientDto,
@@ -27,6 +31,9 @@ import {
   EditDepositDto,
   PreviewGradingDto,
   GetMovementDto,
+  AttachClientDto,
+  DetachClientDto,
+  LookupClientDto,
 } from './dto/wm.dto';
 import { CreateWithdrawalDto } from '../withdrawals/dto/withdrawals.dto';
 import { CreateLoanDto } from '../loans/dto/loans.dto';
@@ -35,10 +42,11 @@ import { JwtAuthGuard } from '../auth/jwt.guard';
 import { RolesGuard } from '../auth/roles.guard';
 import { Roles } from '../auth/roles.decorator';
 import { CurrentUser } from '../common/decorators/user.decorator';
+import { RequestDepositorOtpDto } from '../security/dto/request-otp.dto';
 
 @ApiTags('Warehouse Manager')
 @ApiBearerAuth()
-@Roles('WAREHOUSE_MANAGER', 'TENANT_ADMIN', 'GLOBAL_ADMIN')
+@Roles('WAREHOUSE_MANAGER', 'TENANT_ADMIN')
 @UseGuards(JwtAuthGuard, RolesGuard)
 @Controller('manager')
 export class WarehouseManagerController {
@@ -110,10 +118,36 @@ export class WarehouseManagerController {
     return this.service.getClientStats(tenantId, userId);
   }
 
-  @Get('clients/lookup')
+  @Throttle(IDENTITY_LOOKUP)
+  @Post('clients/lookup')
+  @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary:
-      'Look up an EXISTING client in this tenant by NIN / BVN / national ID / generic ID number. Used by the "add existing client to another warehouse" flow — a WM types the identifier, we return a slim identity envelope so the FE can render a preview card before the WM commits to attaching.',
+      'Look up an existing client by NIN / BVN / national ID / ID number, with the identifier in the body (R-08). Same answer, hardening and limit as the GET, which it replaces.',
+  })
+  lookupClient(
+    @CurrentUser('tenantId') tenantId: string,
+    @CurrentUser('id') userId: string,
+    @Body() body: LookupClientDto,
+    @CurrentUser('warehouseId') deskWarehouseId?: string,
+  ) {
+    return this.service.lookupClientByIdentifier(
+      tenantId,
+      userId,
+      body.identifier,
+      body.warehouseId ?? deskWarehouseId ?? null,
+    );
+  }
+
+  /** Deprecated: puts the identifier in the URL. Use POST clients/lookup. */
+  @Throttle(IDENTITY_LOOKUP)
+  @Get('clients/lookup')
+  @Header('Deprecation', 'true')
+  @Header('Link', '</store/v1/manager/clients/lookup>; rel="successor-version"')
+  @ApiOperation({
+    deprecated: true,
+    summary:
+      'Deprecated: use POST /manager/clients/lookup. Look up an EXISTING client in this tenant by NIN / BVN / national ID / generic ID number. Used by the "add existing client to another warehouse" flow — a WM types the identifier, we return a slim identity envelope so the FE can render a preview card before the WM commits to attaching.',
     description:
       'Uniform-shape response regardless of hit/miss/out-of-scope + a 200ms wall-clock floor + audit-log write + 10-per-minute rate limit. All four are anti-probing hardening — without them, an operator could enumerate NIN/BVN existence via timing or error-shape differences. `warehouseId` (optional) is the warehouse the WM is currently signed into; when provided, it\'s excluded from the `presentInOtherWarehouses` count so the number reads correctly from the WM\'s perspective.',
   })
@@ -126,19 +160,21 @@ export class WarehouseManagerController {
     name: 'warehouseId',
     required: false,
     description:
-      "The warehouse the WM is currently working in. Excluded from `presentInOtherWarehouses` so the count reads as 'other warehouses'.",
+      "The warehouse the WM is currently working in. Excluded from `presentInOtherWarehouses` so the count reads as 'other warehouses'. Defaults to a desk session's warehouse.",
   })
   lookupClientByIdentifier(
     @CurrentUser('tenantId') tenantId: string,
     @CurrentUser('id') userId: string,
     @Query('identifier') identifier: string,
     @Query('warehouseId') warehouseId?: string,
+    @CurrentUser('warehouseId') deskWarehouseId?: string,
   ) {
+    // AUTH-03: a desk session defaults to the warehouse it was opened at.
     return this.service.lookupClientByIdentifier(
       tenantId,
       userId,
       identifier,
-      warehouseId ?? null,
+      warehouseId ?? deskWarehouseId ?? null,
     );
   }
 
@@ -171,15 +207,14 @@ export class WarehouseManagerController {
     @CurrentUser('tenantId') tenantId: string,
     @CurrentUser('id') userId: string,
     @Param('warehouseId') warehouseId: string,
-    @Body('clientId') clientId: string,
-    @Body('reason') reason?: string,
+    @Body() body: AttachClientDto,
   ) {
     return this.service.attachClientToWarehouse(
       tenantId,
       userId,
       warehouseId,
-      clientId,
-      reason,
+      body.clientId,
+      body.reason,
     );
   }
 
@@ -194,14 +229,14 @@ export class WarehouseManagerController {
     @CurrentUser('id') userId: string,
     @Param('warehouseId') warehouseId: string,
     @Param('clientId') clientId: string,
-    @Body('reason') reason?: string,
+    @Body() body: DetachClientDto,
   ) {
     return this.service.detachClientFromWarehouse(
       tenantId,
       userId,
       warehouseId,
       clientId,
-      reason,
+      body.reason,
     );
   }
 
@@ -216,6 +251,32 @@ export class WarehouseManagerController {
     @Param('id') id: string,
   ) {
     return this.service.getClient(tenantId, id, userId);
+  }
+
+  @Get('clients/:id/kyc')
+  @ApiOperation({
+    summary:
+      "The client's identifiers in full (NIN, BVN, ID numbers, account number, mother's maiden name), for the edit form: the detail masks them (B-12). Same scope as the detail; every read is audited.",
+  })
+  getClientKyc(
+    @CurrentUser('tenantId') tenantId: string,
+    @CurrentUser('id') userId: string,
+    @Param('id') id: string,
+  ) {
+    return this.service.getClientKyc(tenantId, id, userId);
+  }
+
+  @Post('clients/:id/password-link')
+  @ApiOperation({
+    summary:
+      "Email a client in your scope a link to set their password: an invite if they've never signed in, else a reset. No password is returned or set here (SEC-09). Audited.",
+  })
+  sendClientPasswordLink(
+    @CurrentUser('tenantId') tenantId: string,
+    @CurrentUser('id') userId: string,
+    @Param('id') id: string,
+  ) {
+    return this.service.sendClientPasswordLink(tenantId, id, userId);
   }
 
   @Get('clients/:id/receipts')
@@ -258,6 +319,7 @@ export class WarehouseManagerController {
     });
   }
 
+  @Idempotent()
   @Post('clients')
   @ApiOperation({ summary: 'Register a new client (returns login credentials ONCE)' })
   createClient(
@@ -480,38 +542,28 @@ export class WarehouseManagerController {
     return this.service.getClientPledgeableReceipts(tenantId, id, commodity);
   }
 
+  @Throttle(CODE_REQUEST)
   @Post('clients/:id/transactions/request-otp')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary:
-      "Request a 2FA OTP for an on-behalf transaction. OTP is delivered to the CLIENT (not the WM) — the WM asks the client to read it back so they can submit it with the create-on-behalf request. Always returns success (doesn't reveal whether the client has 2FA on).",
-  })
-  @ApiBody({
-    schema: {
-      type: 'object',
-      required: ['purpose'],
-      properties: {
-        purpose: {
-          type: 'string',
-          enum: ['WITHDRAWAL', 'LOAN', 'TRADE'],
-        },
-      },
-    },
+      "Request the client's OTP for an on-behalf withdrawal, trade or loan on one receipt (`resourceId`), with its terms: `quantity` for a withdrawal, `pricePerUnit` for a listing, `amount` for a loan. The code always goes to the CLIENT, whatever their 2FA setting (AZ-08): the email says what it approves, and the client reads it back to the WM. It works only for that receipt and those terms.",
   })
   requestClientTransactionOtp(
     @CurrentUser('tenantId') tenantId: string,
     @CurrentUser('id') managerUserId: string,
     @Param('id') clientUserId: string,
-    @Body('purpose') purpose: TransactionOtpPurpose,
+    @Body() dto: RequestDepositorOtpDto,
   ) {
     return this.service.requestClientTransactionOtp(
       tenantId,
       managerUserId,
       clientUserId,
-      purpose,
+      dto,
     );
   }
 
+  @Idempotent()
   @Post('clients/:id/withdrawals')
   @ApiOperation({ summary: 'Create a withdrawal request on a client’s behalf' })
   createWithdrawalOnBehalf(
@@ -539,6 +591,7 @@ export class WarehouseManagerController {
     return this.service.createLoanOnBehalf(tenantId, id, managerUserId, dto);
   }
 
+  @Idempotent()
   @Post('clients/:id/trades')
   @ApiOperation({ summary: 'Push a client’s receipt to the exchange (trade) on their behalf' })
   createTradeOnBehalf(
@@ -563,6 +616,7 @@ export class WarehouseManagerController {
     return this.service.previewGrading(tenantId, dto);
   }
 
+  @Idempotent()
   @Post('deposits')
   @ApiOperation({
     summary:
@@ -573,8 +627,15 @@ export class WarehouseManagerController {
     @CurrentUser('id') userId: string,
     @CurrentUser('roles') roles: string[],
     @Body() dto: CreateDepositDto,
+    @Headers('idempotency-key') idempotencyKey?: string,
   ) {
-    return this.service.createDeposit(tenantId, userId, roles ?? [], dto);
+    return this.service.createDeposit(
+      tenantId,
+      userId,
+      roles ?? [],
+      dto,
+      idempotencyKey,
+    );
   }
 
   @Patch('deposits/:receiptId')

@@ -1,4 +1,11 @@
-import { Controller, Get, Param, Query, UseGuards } from '@nestjs/common';
+import {
+  Controller,
+  Get,
+  NotImplementedException,
+  Param,
+  Query,
+  UseGuards,
+} from '@nestjs/common';
 import {
   ApiTags,
   ApiOperation,
@@ -15,7 +22,8 @@ import {
 } from './dto/receipts.dto';
 import { JwtAuthGuard } from '../auth/jwt.guard';
 import { CurrentUser } from '../common/decorators/user.decorator';
-import { ClientScopeId } from '../common/decorators/client-scope-id.decorator';
+import { ReadScope } from '../common/access-scope';
+import type { AccessScope } from '../common/access-scope';
 
 @ApiTags('Warehouse Receipts')
 @ApiBearerAuth()
@@ -38,19 +46,26 @@ export class ReceiptsController {
   @ApiQuery({ name: 'page', required: false })
   @ApiQuery({ name: 'limit', required: false })
   @ApiQuery({ name: 'search', required: false })
+  @ApiQuery({
+    name: 'pledgeable',
+    required: false,
+    description:
+      'true: only receipts that can be pledged now (active and approved), for the new-pledge picker (R-74).',
+  })
   @ApiResponse({ status: 200, type: PaginatedReceiptResponseDto })
   getReceipts(
     @CurrentUser('tenantId') tenantId: string,
-    @ClientScopeId() forClientId: string | undefined,
+    @ReadScope() scope: AccessScope,
     @Query('status') status?: string,
     @Query('page') page?: string,
     @Query('limit') limit?: string,
     @Query('search') search?: string,
+    @Query('pledgeable') pledgeable?: string,
   ) {
     return this.receiptsService.getReceipts(
       tenantId,
-      { status, page, limit, search },
-      forClientId,
+      { status, page, limit, search, pledgeable: pledgeable === 'true' },
+      scope,
     );
   }
 
@@ -59,9 +74,9 @@ export class ReceiptsController {
   @ApiResponse({ status: 200, type: ReceiptStatsDto })
   getReceiptStats(
     @CurrentUser('tenantId') tenantId: string,
-    @ClientScopeId() forClientId: string | undefined,
+    @ReadScope() scope: AccessScope,
   ) {
-    return this.receiptsService.getReceiptStats(tenantId, forClientId);
+    return this.receiptsService.getReceiptStats(tenantId, scope);
   }
 
   @Get(':id')
@@ -70,25 +85,36 @@ export class ReceiptsController {
   @ApiResponse({ status: 200, type: ReceiptDetailsDto })
   getReceiptDetail(
     @CurrentUser('tenantId') tenantId: string,
-    @ClientScopeId() forClientId: string | undefined,
+    @ReadScope() scope: AccessScope,
     @Param('id') id: string,
   ) {
-    return this.receiptsService.getReceiptDetail(tenantId, id, forClientId);
+    return this.receiptsService.getReceiptDetail(tenantId, id, scope);
   }
 
+  // Receipt documents are decision D-14. Until they exist these answer 501
+  // with a code, not a 200 with placeholder text (R-13).
   @Get(':id/pdf')
-  @ApiOperation({ summary: 'Stream PDF version of receipt' })
+  @ApiOperation({ summary: 'Receipt as a PDF (not available yet)' })
   @ApiParam({ name: 'id' })
-  @ApiResponse({ status: 200, description: 'PDF Buffer' })
-  streamPdf(@Param('id') id: string) {
-    return 'PDF Buffer Stub';
+  @ApiResponse({ status: 501, description: 'NOT_IMPLEMENTED' })
+  streamPdf(): never {
+    throw receiptDocumentsNotAvailable();
   }
 
   @Get(':id/download')
-  @ApiOperation({ summary: 'Download receipt as PDF' })
+  @ApiOperation({
+    summary: 'Download the receipt as a PDF (not available yet)',
+  })
   @ApiParam({ name: 'id' })
-  @ApiResponse({ status: 200, description: 'File Download' })
-  downloadDepositReceipt(@Param('id') id: string) {
-    return 'File Download Stub';
+  @ApiResponse({ status: 501, description: 'NOT_IMPLEMENTED' })
+  downloadDepositReceipt(): never {
+    throw receiptDocumentsNotAvailable();
   }
+}
+
+function receiptDocumentsNotAvailable() {
+  return new NotImplementedException({
+    code: 'NOT_IMPLEMENTED',
+    message: 'Receipt documents are not available yet.',
+  });
 }

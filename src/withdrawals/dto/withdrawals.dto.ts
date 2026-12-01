@@ -1,19 +1,45 @@
-import { IsString, IsNumber, IsOptional, IsDateString } from 'class-validator';
+import {
+  IsDateString,
+  IsNumber,
+  IsOptional,
+  IsPositive,
+  IsString,
+  MaxLength,
+} from 'class-validator';
+import { ApiPropertyOptional } from '@nestjs/swagger';
 
-export class CalculateWithdrawalDto {
+class WithdrawalAmountDto {
   @IsString()
   receiptId!: string;
 
-  @IsNumber()
+  // Receipts are stored to 3 decimal places (INT-03); whole numbers for
+  // BAG and UNIT commodities are checked in the service.
+  @IsNumber(
+    { allowNaN: false, allowInfinity: false, maxDecimalPlaces: 3 },
+    { message: 'quantity must be a number with at most 3 decimal places' },
+  )
+  @IsPositive()
   quantity!: number;
 }
 
-export class CreateWithdrawalDto extends CalculateWithdrawalDto {
+export class CalculateWithdrawalDto extends WithdrawalAmountDto {
+  /**
+   * The planned collection date (`YYYY-MM-DD`). With it, the quote covers
+   * storage through that day, which is what the withdrawal will charge
+   * (FEE-03); without it, storage to now.
+   */
+  @IsOptional()
+  @IsDateString()
+  plannedDate?: string;
+}
+
+export class CreateWithdrawalDto extends WithdrawalAmountDto {
   @IsOptional()
   @IsString()
   reason?: string;
 
-  @IsString()
+  /** `YYYY-MM-DD`, today or later. The fee covers storage through it. */
+  @IsDateString()
   plannedDate!: string;
 
   // 2FA fields — required only when the acting client has 2FA enabled.
@@ -89,4 +115,24 @@ export class EditWithdrawalDto {
   // Free-text audit reason — recorded on the ActivityLog row so the trail
   // captures WHY the edit happened.
   @IsOptional() @IsString() editReason?: string;
+}
+
+/** POST /withdrawals/:id/cancel (FLOW-03). */
+export class CancelWithdrawalDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  reason?: string;
+}
+
+/**
+ * POST /withdrawals/:id/reject and POST /admin/withdrawals/:id/reject: the
+ * reason is kept and told to the client.
+ */
+export class RejectWithdrawalDto {
+  @ApiPropertyOptional({ maxLength: 500 })
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  reason?: string;
 }

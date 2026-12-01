@@ -1,12 +1,17 @@
 /**
  * Phase 2 ledger — DB-backed correctness suite.
  *
- * Requires a reachable Postgres (the Neon BRANCH). Run with:
- *   npm run test:inventory:e2e
+ * Needs a throwaway local Postgres with the migrations applied, named in
+ * E2E_DATABASE_URL (localhost only, like the phase suites); skipped
+ * otherwise. It never uses DATABASE_URL, which .env may point at a shared
+ * database. Run with:
+ *   E2E_DATABASE_URL=postgresql://postgres:pw@localhost:55433/ss_e2e \
+ *     npm run test:inventory:e2e
  *
  * Self-contained: does NOT import AppModule (which is mid-refactor). Each run
  * uses a fresh random tenant, so runs are independent and need no cleanup for
- * correctness; afterAll does a best-effort soft delete (branch is disposable).
+ * correctness; afterAll does a best-effort soft delete (the database is
+ * disposable).
  */
 import { randomUUID } from 'node:crypto';
 import { PrismaService } from '../../src/prisma/prisma.service';
@@ -14,6 +19,15 @@ import { InventoryLedgerService } from '../../src/inventory/inventory-ledger.ser
 import { InventoryReconService } from '../../src/inventory/inventory.recon';
 
 jest.setTimeout(180_000);
+
+const DB_URL = process.env.E2E_DATABASE_URL;
+const runsLocally = !!DB_URL && /@(localhost|127\.0\.0\.1)[:/]/.test(DB_URL);
+const suite = runsLocally ? describe : describe.skip;
+// PrismaService connects to DATABASE_URL, which importing it may have
+// loaded from .env: point it at the throwaway database, or nowhere.
+process.env.DATABASE_URL = runsLocally
+  ? DB_URL
+  : 'postgresql://ledger-e2e-skipped@127.0.0.1:1/none';
 
 const prisma = new PrismaService();
 const ledger = new InventoryLedgerService(prisma);
@@ -86,10 +100,12 @@ async function depositApproved(f: Fixtures, qty: string) {
 
 let f: Fixtures;
 beforeAll(async () => {
+  if (!runsLocally) return;
   await prisma.$connect();
   f = await mkFixtures();
 });
 afterAll(async () => {
+  if (!runsLocally) return;
   try {
     await prisma.$executeRawUnsafe(
       'DELETE FROM inventory_events WHERE tenant_id = $1',
@@ -101,7 +117,7 @@ afterAll(async () => {
   await prisma.$disconnect();
 });
 
-describe('lifecycle: deposit → approve → hold → approveHold → consume', () => {
+suite('lifecycle: deposit → approve → hold → approveHold → consume', () => {
   it('splits 100 into held 40 + remainder 60 and stays reconciled', async () => {
     const root = await depositApproved(f, '100');
 
@@ -135,12 +151,14 @@ describe('lifecycle: deposit → approve → hold → approveHold → consume', 
     await ledger.approveHold({
       tenantId: f.tenantId,
       heldReceiptId: held.id,
+      expectedStatus: 'HELD_WITHDRAWAL',
       actorUserId: f.clientId,
       idempotencyKey: `aph:${held.id}`,
     });
     await ledger.consume({
       tenantId: f.tenantId,
       heldReceiptId: held.id,
+      expectedStatus: 'HELD_WITHDRAWAL',
       actorUserId: f.clientId,
       idempotencyKey: `con:${held.id}`,
     });
@@ -169,6 +187,7 @@ describe('lifecycle: deposit → approve → hold → approveHold → consume', 
     await ledger.release({
       tenantId: f.tenantId,
       heldReceiptId: held.id,
+      expectedStatus: 'HELD_TRADE',
       actorUserId: f.clientId,
       idempotencyKey: `rel:${held.id}`,
     });
@@ -208,7 +227,7 @@ describe('lifecycle: deposit → approve → hold → approveHold → consume', 
   });
 });
 
-describe('idempotency', () => {
+suite('idempotency', () => {
   it('same key twice → same held node, one event, reconciled', async () => {
     const root = await depositApproved(f, '100');
     const key = `hold:${randomUUID()}`;
@@ -225,15 +244,77 @@ describe('idempotency', () => {
     const b = await ledger.hold(args);
     expect(b.held.id).toBe(a.held.id);
 
+    // Keys are stored per tenant (AZ-07).
     const events = await prisma.inventoryEvent.count({
-      where: { idempotencyKey: key },
+      where: { idempotencyKey: `${f.tenantId}:${key}` },
     });
     expect(events).toBe(1);
     expect((await recon.reconcileRoot(root.id)).balanced).toBe(true);
   });
+
+  it('never replays another tenant’s operation with the same key (AZ-07)', async () => {
+    const other = await mkFixtures();
+    const mine = await depositApproved(f, '100');
+    const theirs = await depositApproved(other, '100');
+    const key = `hold:${randomUUID()}`;
+    const hold = (fx: typeof f, sourceReceiptId: string) =>
+      ledger.hold({
+        tenantId: fx.tenantId,
+        sourceReceiptId,
+        quantity: '10',
+        heldStatus: 'HELD_WITHDRAWAL' as const,
+        txnType: 'WITHDRAWAL' as const,
+        txnId: randomUUID(),
+        idempotencyKey: key,
+      });
+    const a = await hold(f, mine.id);
+    const b = await hold(other, theirs.id);
+    expect(b.held.id).not.toBe(a.held.id);
+    expect(b.held.tenantId).toBe(other.tenantId);
+    // An event recorded before keys were scoped is still replayed, in its
+    // own tenant only.
+    const fresh = await depositApproved(f, '100');
+    const legacy = `legacy:${randomUUID()}`;
+    const first = await ledger.hold({
+      tenantId: f.tenantId,
+      sourceReceiptId: fresh.id,
+      quantity: '5',
+      heldStatus: 'HELD_WITHDRAWAL' as const,
+      txnType: 'WITHDRAWAL' as const,
+      txnId: randomUUID(),
+      idempotencyKey: legacy,
+    });
+    await prisma.inventoryEvent.updateMany({
+      where: { idempotencyKey: `${f.tenantId}:${legacy}` },
+      data: { idempotencyKey: legacy },
+    });
+    const again = await ledger.hold({
+      tenantId: f.tenantId,
+      sourceReceiptId: fresh.id,
+      quantity: '5',
+      heldStatus: 'HELD_WITHDRAWAL' as const,
+      txnType: 'WITHDRAWAL' as const,
+      txnId: randomUUID(),
+      idempotencyKey: legacy,
+    });
+    expect(again.held.id).toBe(first.held.id);
+    // …and never across tenants.
+    const theirsFresh = await depositApproved(other, '100');
+    const theirHold = await ledger.hold({
+      tenantId: other.tenantId,
+      sourceReceiptId: theirsFresh.id,
+      quantity: '5',
+      heldStatus: 'HELD_WITHDRAWAL' as const,
+      txnType: 'WITHDRAWAL' as const,
+      txnId: randomUUID(),
+      idempotencyKey: legacy,
+    });
+    expect(theirHold.held.tenantId).toBe(other.tenantId);
+    expect(theirHold.held.id).not.toBe(first.held.id);
+  });
 });
 
-describe('concurrency — no oversell under contention', () => {
+suite('concurrency — no oversell under contention', () => {
   it('8 parallel holds of 70 on a 100 leaf: exactly one wins', async () => {
     const root = await depositApproved(f, '100');
 
@@ -270,7 +351,7 @@ describe('concurrency — no oversell under contention', () => {
   });
 });
 
-describe('property — invariant holds across a random op sequence', () => {
+suite('property — invariant holds across a random op sequence', () => {
   it('reconciles after every step', async () => {
     const root = await depositApproved(f, '1000');
     // tiny seeded LCG for determinism
@@ -311,6 +392,7 @@ describe('property — invariant holds across a random op sequence', () => {
           await ledger.consume({
             tenantId: f.tenantId,
             heldReceiptId: hId,
+            expectedStatus: 'HELD_WITHDRAWAL',
             actorUserId: f.clientId,
             idempotencyKey: `con:${hId}`,
           });
@@ -318,6 +400,7 @@ describe('property — invariant holds across a random op sequence', () => {
           await ledger.release({
             tenantId: f.tenantId,
             heldReceiptId: hId,
+            expectedStatus: 'HELD_WITHDRAWAL',
             actorUserId: f.clientId,
             idempotencyKey: `rel:${hId}`,
           });
